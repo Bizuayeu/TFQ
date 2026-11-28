@@ -49,6 +49,10 @@ int main(int argc, char** argv) {
     std::string model_dir = "", out_dir = "", trace_path = "", tables_path = "", mode = "heat43";
     int l_start = 3, l_end = 44;
     bool skip_existing = false, shared_pw4 = true, fast4b = false, head_pw5 = false, all_pw5 = false, skip_head = false;
+    // The routed experts' encoder: beam width and tile-scale shrink. The defaults are the format's encoder (the bytes
+    // the golden hashes pin); other values are for measuring, and are written to the log.
+    uint32_t beam = 256u;
+    float moe_shrink = 1.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -65,9 +69,26 @@ int main(int argc, char** argv) {
         else if (a == "--head-pw5") head_pw5 = true;
         else if (a == "--all-pw5") { all_pw5 = true; shared_pw4 = false; head_pw5 = true; }
         else if (a == "--skip-head") skip_head = true;
+        else if (a == "--beam" && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "256") beam = 256u;
+            else if (v == "512") beam = 512u;
+            else if (v == "1024") beam = 1024u;
+            else { fprintf(stderr, "Error: --beam %s (want 256, 512 or 1024)\n", v.c_str()); return 1; }
+        }
+        else if (a == "--moe-shrink" && i + 1 < argc) {
+            const char* v = argv[++i];
+            char* end = nullptr;
+            float x = strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(x) || !(x > 0.0f)) {
+                fprintf(stderr, "Error: --moe-shrink %s (want a finite number > 0)\n", v);
+                return 1;
+            }
+            moe_shrink = x;
+        }
     }
     if (model_dir.empty() || out_dir.empty()) {
-        fprintf(stderr, "Usage: %s --model <dir> --out <dir> [--mode heat543|heat43|heat443|uniform4|uniform3|heat432|heat42|heat43225|uniform2|uniform225|nonmoe] [--layers S E] [--trace <file>] [--fast4b] [--shared-pw5] [--head-pw5] [--all-pw5] [--skip-head] [--skip-existing] [--tables <path>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model <dir> --out <dir> [--mode heat543|heat43|heat443|uniform4|uniform3|heat432|heat42|heat43225|uniform2|uniform225|nonmoe] [--layers S E] [--trace <file>] [--fast4b] [--shared-pw5] [--head-pw5] [--all-pw5] [--skip-head] [--skip-existing] [--tables <path>] [--beam 256|512|1024] [--moe-shrink X]\n", argv[0]);
         return 1;
     }
     if (mode != "heat543" && mode != "heat43" && mode != "heat443" && mode != "uniform4" && mode != "uniform3" &&
@@ -299,7 +320,7 @@ int main(int argc, char** argv) {
     TFQ_CUDA_CHECK(cudaMalloc(&d_rot, MAX_E * 4ULL));
     TFQ_CUDA_CHECK(cudaMalloc(&d_ss,  (size_t)N_SC * 128ULL * 4ULL));
     TFQ_CUDA_CHECK(cudaMalloc(&d_str, MAX_E * 4ULL));
-    TFQ_CUDA_CHECK(cudaMalloc(&d_hist, (size_t)CHUNK_STR * (size_t)(H / 4) * 256ULL * 4ULL));
+    TFQ_CUDA_CHECK(cudaMalloc(&d_hist, (size_t)CHUNK_STR * (size_t)(H / 4) * (size_t)beam * 4ULL));
     TFQ_CUDA_CHECK(cudaMalloc(&d_pack, (size_t)(I / 16) * (size_t)(H / 128) * 10ULL * 32ULL * 4ULL));
     TFQ_CUDA_CHECK(cudaMalloc(&d_sc,  (size_t)N_SC * 2ULL));
     TFQ_CUDA_CHECK(cudaMalloc(&d_se,  (size_t)(std::max(H, I) / 16) * 2ULL * 4ULL));
@@ -339,6 +360,9 @@ int main(int argc, char** argv) {
                 used_trace
                 ? ("TRACE-GUIDED (uses calibration routing counts from " + trace_path + ")").c_str()
                 : datafree);
+            if (beam != 256u || moe_shrink != 1.0f)
+                printf("GLM MoE CUDA | routed encoder: beam %u, shrink %.6g (measuring; the default is beam 256, shrink 1)\n",
+                    beam, (double)moe_shrink);
             fflush(stdout);
         }
         std::vector<PrismExpertMeta> metas(N_EXP);
@@ -381,7 +405,7 @@ int main(int argc, char** argv) {
             for (int p = 0; p < 3; ++p) {
                 uint32_t R = proj_R[p], C = proj_C[p];
                 char base[256]; snprintf(base, sizeof(base), "%s.%d.mlp.experts.%d.%s", layer_prefix.c_str(), lyr, e, proj_names[p]);
-                MatParams mp{R, C, b, 1.0f, 0u, 0u};
+                MatParams mp{R, C, b, moe_shrink, 0u, 0u};
                 if (src_bf16) {
                     std::string dtype; size_t nw = 0; int tR = 0, tC = 0;
                     const uint8_t* wp = cache.get_tensor(std::string(base) + ".weight", &dtype, &nw, &tR, &tC);
@@ -424,7 +448,7 @@ int main(int argc, char** argv) {
                     uint32_t n_str = (R / 16u) * 32u;
                     for (uint32_t off = 0; off < n_str; off += CHUNK_STR) {
                         uint32_t cnt = std::min(CHUNK_STR, n_str - off);
-                        launch_prism_encode(b, cnt, d_str, d_lut[b], d_c64[b], d_grid[b], d_hist, d_pack, EncParams{R, C, b, off, cnt});
+                        launch_prism_encode(b, cnt, d_str, d_lut[b], d_c64[b], d_grid[b], d_hist, d_pack, EncParams{R, C, b, off, cnt}, beam);
                     }
                     prism_verify_v3_snr_kernel<<<R / 16u, 32>>>(d_pack, d_sc, d_lut[b], d_c64[b], d_rot, d_se, mp);
                     TFQ_CUDA_CHECK(cudaDeviceSynchronize());

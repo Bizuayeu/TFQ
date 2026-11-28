@@ -426,7 +426,10 @@ __global__ void finalize_scales_and_pack_nax_kernel(
     }
 }
 
-template <uint32_t B, uint32_t LUT_N, uint32_t C_SHIFT, uint32_t H_SHIFT, uint32_t G, uint32_t KC, uint32_t K_KEEP>
+// BEAM: the beam's width. 256 is the encoder every converter uses (the bytes the golden hashes pin); 512 and 1024 are
+// for measuring what a wider search buys, and need scratch_hist of n_streams * n_pairs * BEAM words.
+template <uint32_t B, uint32_t LUT_N, uint32_t C_SHIFT, uint32_t H_SHIFT, uint32_t G, uint32_t KC, uint32_t K_KEEP,
+          uint32_t BEAM = 256u>
 __global__ void prism_encode_v3_kernel(
     const float* __restrict__ W_streams,
     const uint32_t* __restrict__ lut_u32,
@@ -444,7 +447,9 @@ __global__ void prism_encode_v3_kernel(
     const uint32_t my_lane   = stream_id & 31u;
     const uint32_t K_len     = P.C >> 1;
     const uint32_t n_pairs   = K_len >> 1;
-    constexpr uint32_t BEAM     = 256u;
+    static_assert(BEAM == 256u || BEAM == 512u || BEAM == 1024u, "the beam is 256, 512 or 1024 wide");
+    constexpr uint32_t PER      = BEAM / 128u;                                    // beam slots a thread holds
+    constexpr uint32_t PB       = BEAM == 256u ? 8u : (BEAM == 512u ? 9u : 10u);  // bits of a parent in a record
     constexpr uint32_t N_SYM    = 1u << (2u * B);
     constexpr uint32_t SYM_MASK = N_SYM - 1u;
     constexpr uint32_t C_MASK   = (1u << C_SHIFT) - 1u;
@@ -452,11 +457,11 @@ __global__ void prism_encode_v3_kernel(
     constexpr float INV_STEP    = static_cast<float>(G) / (2.0f * RMAX);
 
     const float* y_ptr = W_streams + static_cast<uint64_t>(stream_id) * K_len;
-    uint32_t* hist_ptr = scratch_hist + static_cast<uint64_t>(gid) * n_pairs * 256ull;
+    uint32_t* hist_ptr = scratch_hist + static_cast<uint64_t>(gid) * n_pairs * static_cast<uint64_t>(BEAM);
 
-    __shared__ float cur_cost[256], nxt_cost[256];
-    __shared__ uint32_t cur_state[256], nxt_state[256];
-    __shared__ uint32_t cur_hprev[256], nxt_hprev[256];
+    __shared__ float cur_cost[BEAM], nxt_cost[BEAM];
+    __shared__ uint32_t cur_state[BEAM], nxt_state[BEAM];
+    __shared__ uint32_t cur_hprev[BEAM], nxt_hprev[BEAM];
     __shared__ float sg_min[4], sg_sum[4], cmin_tg, inv_step_tg;
     __shared__ uint32_t bins[64], sg_scan[4], cut_bin_tg, lt_base_tg, eq_quota_tg;
 
@@ -474,11 +479,14 @@ __global__ void prism_encode_v3_kernel(
         bool is_odd = (pair & 1u) != 0u;
 
         if (cur_n * K_KEEP <= BEAM) {
-            if (tid < cur_n) {
-                float bc = cur_cost[tid];
-                uint32_t st = cur_state[tid];
+            #pragma unroll
+            for (uint32_t s = 0; s < PER; ++s) {
+            const uint32_t pi = tid + s * 128u;
+            if (pi < cur_n) {
+                float bc = cur_cost[pi];
+                uint32_t st = cur_state[pi];
                 uint32_t h = st * 0x9E3779B1u;
-                uint32_t h_c = is_odd ? cur_hprev[tid] : h;
+                uint32_t h_c = is_odd ? cur_hprev[pi] : h;
                 uint2 cs = __ldg(&c64[(h_c >> 16) & 63u]);
                 __half2 c_s = enc_u32_to_h2(cs.x), c_t = enc_u32_to_h2(cs.y);
                 float2 fs = __half22float2(c_s), ft = __half22float2(c_t);
@@ -515,18 +523,19 @@ __global__ void prism_encode_v3_kernel(
                 uint32_t next_hp = is_odd ? 0u : h;
                 #pragma unroll
                 for (uint32_t k = 0; k < K_KEEP; ++k) {
-                    uint32_t dst = tid * K_KEEP + k;
+                    uint32_t dst = pi * K_KEEP + k;
                     uint32_t sym = bs[k];
                     nxt_cost[dst]  = bc + bd[k];
                     nxt_state[dst] = st_sh | sym;
                     nxt_hprev[dst] = next_hp;
-                    hist_ptr[static_cast<uint64_t>(pair) * 256ull + dst] = tid | (sym << 8);
+                    hist_ptr[static_cast<uint64_t>(pair) * BEAM + dst] = pi | (sym << PB);
                 }
+            }
             }
             cur_n *= K_KEEP;
             __syncthreads();
             #pragma unroll
-            for (uint32_t s = 0; s < 2u; ++s) {
+            for (uint32_t s = 0; s < PER; ++s) {
                 uint32_t i = tid + s * 128u;
                 if (i < cur_n) { cur_cost[i] = nxt_cost[i]; cur_state[i] = nxt_state[i]; cur_hprev[i] = nxt_hprev[i]; }
             }
@@ -534,12 +543,12 @@ __global__ void prism_encode_v3_kernel(
             continue;
         }
 
-        float r_bc[2]; uint32_t r_st_sh[2], r_hp[2];
-        float r_d[2][K_KEEP]; uint16_t r_sym[2][K_KEEP];
+        float r_bc[PER]; uint32_t r_st_sh[PER], r_hp[PER];
+        float r_d[PER][K_KEEP]; uint16_t r_sym[PER][K_KEEP];
         float my_min = 1e30f, my_sum = 0.0f;
 
         #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
+        for (uint32_t s = 0; s < PER; ++s) {
             uint32_t pi = tid + s * 128u;
             if (pi < cur_n) {
                 float bc = cur_cost[pi];
@@ -600,9 +609,9 @@ __global__ void prism_encode_v3_kernel(
         __syncthreads();
         float cmin = cmin_tg, inv_step = inv_step_tg;
 
-        uint8_t r_bi[2][K_KEEP];
+        uint8_t r_bi[PER][K_KEEP];
         #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
+        for (uint32_t s = 0; s < PER; ++s) {
             uint32_t pi = tid + s * 128u;
             if (pi < cur_n) {
                 float bc = r_bc[s] - cmin;
@@ -632,7 +641,7 @@ __global__ void prism_encode_v3_kernel(
         // Deterministic block-wide exclusive scan over (my_eq << 16 | my_lt) in fixed (tid, s, k) order.
         uint32_t my_lt = 0u, my_eq = 0u;
         #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
+        for (uint32_t s = 0; s < PER; ++s) {
             uint32_t pi = tid + s * 128u;
             if (pi < cur_n) {
                 #pragma unroll
@@ -662,7 +671,7 @@ __global__ void prism_encode_v3_kernel(
         uint32_t pos_eq = base_packed >> 16;
 
         #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
+        for (uint32_t s = 0; s < PER; ++s) {
             uint32_t pi = tid + s * 128u;
             if (pi < cur_n) {
                 float bc_raw = r_bc[s];
@@ -675,7 +684,7 @@ __global__ void prism_encode_v3_kernel(
                         if (pos < lt_base) {
                             uint32_t sym = r_sym[s][k];
                             nxt_cost[pos] = bc_raw + r_d[s][k]; nxt_state[pos] = st_sh | sym; nxt_hprev[pos] = next_hp;
-                            hist_ptr[static_cast<uint64_t>(pair) * 256ull + pos] = pi | (sym << 8);
+                            hist_ptr[static_cast<uint64_t>(pair) * BEAM + pos] = pi | (sym << PB);
                         }
                     } else if (bi == cut_bin) {
                         uint32_t ep = pos_eq++;
@@ -683,7 +692,7 @@ __global__ void prism_encode_v3_kernel(
                             uint32_t pos = lt_base + ep;
                             uint32_t sym = r_sym[s][k];
                             nxt_cost[pos] = bc_raw + r_d[s][k]; nxt_state[pos] = st_sh | sym; nxt_hprev[pos] = next_hp;
-                            hist_ptr[static_cast<uint64_t>(pair) * 256ull + pos] = pi | (sym << 8);
+                            hist_ptr[static_cast<uint64_t>(pair) * BEAM + pos] = pi | (sym << PB);
                         }
                     }
                 }
@@ -692,7 +701,7 @@ __global__ void prism_encode_v3_kernel(
         cur_n = BEAM;
         __syncthreads();
         #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
+        for (uint32_t s = 0; s < PER; ++s) {
             uint32_t i = tid + s * 128u;
             cur_cost[i] = nxt_cost[i] - cmin; cur_state[i] = nxt_state[i]; cur_hprev[i] = nxt_hprev[i];
         }
@@ -704,9 +713,9 @@ __global__ void prism_encode_v3_kernel(
         for (uint32_t i = 0; i < BEAM; ++i) if (cur_cost[i] < best_c) { best_c = cur_cost[i]; best_i = i; }
         uint32_t idx = best_i;
         for (int pair = static_cast<int>(n_pairs) - 1; pair >= 0; --pair) {
-            uint32_t rec = hist_ptr[static_cast<uint64_t>(pair) * 256ull + idx];
-            hist_ptr[static_cast<uint64_t>(pair) * 256ull] = rec >> 8;
-            idx = rec & 255u;
+            uint32_t rec = hist_ptr[static_cast<uint64_t>(pair) * BEAM + idx];
+            hist_ptr[static_cast<uint64_t>(pair) * BEAM] = rec >> PB;
+            idx = rec & (BEAM - 1u);
         }
         uint32_t n_bc = P.C >> 7;
         constexpr uint32_t wpb = B * 2u;
@@ -717,7 +726,7 @@ __global__ void prism_encode_v3_kernel(
             for (uint32_t w = 0; w < wpb; ++w) words[w] = 0u;
             uint32_t bit_pos = 0u;
             for (uint32_t p = 0u; p < 32u; ++p) {
-                uint32_t sym = hist_ptr[static_cast<uint64_t>(bc * 32u + p) * 256ull];
+                uint32_t sym = hist_ptr[static_cast<uint64_t>(bc * 32u + p) * BEAM];
                 for (int k = static_cast<int>(2u * B) - 1; k >= 0; --k) {
                     if ((sym >> k) & 1u) words[bit_pos >> 5] |= (1u << (31u - (bit_pos & 31u)));
                     bit_pos++;
@@ -858,12 +867,26 @@ __global__ void requant_ple_q8_to_qb_kernel(
     for (uint32_t w = 0; w < B; ++w) dst_w[dst_off + w] = words[w];
 }
 
-inline void launch_prism_encode(
+template <uint32_t BEAM>
+inline void launch_prism_encode_beam(
     uint32_t bits, uint32_t grid_n,
     const float* d_streams, const uint32_t* d_lut, const uint2* d_c64, const uint16_t* d_grid,
     uint32_t* d_hist, uint32_t* d_out, EncParams ep
 ) {
-    if (bits == 3u)      prism_encode_v3_kernel<3u,  256u, 2u, 24u, 16u,  8u, 5u><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
-    else if (bits == 4u) prism_encode_v3_kernel<4u, 1024u, 2u, 22u, 16u, 10u, 5u><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
-    else                 prism_encode_v3_kernel<5u, 1024u, 0u, 22u, 32u, 12u, 6u><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    if (bits == 3u)      prism_encode_v3_kernel<3u,  256u, 2u, 24u, 16u,  8u, 5u, BEAM><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    else if (bits == 4u) prism_encode_v3_kernel<4u, 1024u, 2u, 22u, 16u, 10u, 5u, BEAM><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    else                 prism_encode_v3_kernel<5u, 1024u, 0u, 22u, 32u, 12u, 6u, BEAM><<<grid_n, 128>>>(d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+}
+
+// beam: 256 (every converter's encoder) or, for a measurement, 512 or 1024; d_hist then holds grid_n * n_pairs * beam
+// words. Any other width stops the run.
+inline void launch_prism_encode(
+    uint32_t bits, uint32_t grid_n,
+    const float* d_streams, const uint32_t* d_lut, const uint2* d_c64, const uint16_t* d_grid,
+    uint32_t* d_hist, uint32_t* d_out, EncParams ep, uint32_t beam = 256u
+) {
+    if (beam == 256u)       launch_prism_encode_beam<256u>(bits, grid_n, d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    else if (beam == 512u)  launch_prism_encode_beam<512u>(bits, grid_n, d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    else if (beam == 1024u) launch_prism_encode_beam<1024u>(bits, grid_n, d_streams, d_lut, d_c64, d_grid, d_hist, d_out, ep);
+    else { fprintf(stderr, "launch_prism_encode: beam %u (want 256, 512 or 1024)\n", beam); exit(1); }
 }
