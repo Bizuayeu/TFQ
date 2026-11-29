@@ -2,73 +2,81 @@
 set -euo pipefail
 
 TFQ3_VERSION="4.1.0"
+CLI_NAME="${TFQ_CLI_NAME:-tfq3}"
 
 usage() {
-    cat <<'EOF'
-tfq3 — TensorFold Native Quantization (TFQ3 3/4/5-bit, TFQ4 2-bit E8P & TFQ5 1.5..5.0-bit Trellis, Metal & CUDA)
+    cat <<EOF
+${CLI_NAME} — TensorFold Native Quantization (TFQ Golden-Angle Trellis, Metal & CUDA)
+
+Tiers (no "bit" jargon required):
+  ultra     (45 / 4.5)  Studio reference — virtually indistinguishable from FP8/BF16
+  pro       (40 / 4.0)  Flagship sweet spot — near-lossless with large KV headroom
+  balanced  (35 / 3.5)  Fast daily driver + massive context
+  compact   (25 / 2.5)  High-density hero tier (per-128-row-block mixed)
+  micro     (20 / 2.0)  Maximum compression
+  <N>g      (e.g. 512g) Auto-fit to your machine's RAM/VRAM budget
 
 Usage:
-  tfq3 <MODEL> [options]              Convert a model directory or HF repo id to TFQ3/TFQ4/TFQ5
-  tfq3 convert <MODEL> [options]      Same as above
-  tfq3 knapsack --model DIR [options] Solve 0.5 bpw Hessian-KL knapsack -> tfq5_rate_plan.json
-  tfq3 pull <REPO_OR_URL> [options]   Pull a TFQ5 profile (preset, rate, or <N>g budget) & optional TP rank over HTTP Range
-  tfq3 profile-build <REPO_DIR> [opt] Build tfq_profiles.json (tfq-profiles-v1) from multi-tier TFQ shards
-  tfq3 inspect [-v] <TFQ_DIR>         Validate and inspect a TFQ3, TFQ4, or TFQ5 checkpoint
-  tfq3 doctor                         Show detected GPU backend, tools, and install paths
-  tfq3 --version | --help
+  ${CLI_NAME} <MODEL> [options]              Convert a model directory or HF repo id to TFQ
+  ${CLI_NAME} convert <MODEL> [options]      Same as above
+  ${CLI_NAME} knapsack --model DIR [options] Solve 0.5-step Hessian-KL knapsack -> tfq5_rate_plan.json
+  ${CLI_NAME} pull <REPO_OR_URL> [options]   Pull a TFQ tier (ultra|pro|balanced|compact|micro), grade (45|40|25), or budget (512g) + TP rank over HTTP Range
+  ${CLI_NAME} profile-build <REPO_DIR> [opt] Build tfq_profiles.json (tfq-profiles-v1) from multi-tier TFQ shards
+  ${CLI_NAME} inspect [-v] <TFQ_DIR>         Validate and inspect a TFQ checkpoint
+  ${CLI_NAME} doctor                         Show detected GPU backend, tools, and install paths
+  ${CLI_NAME} --version | --help
 
 Options:
-  -o, --out DIR              Output directory (default: <model>-TFQ3, <model>-TFQ4, or <model>-TFQ5)
-  --format FMT               Format selector: tfq3 | tfq4 | tfq5 (default: auto from --bits/--quality/--eq)
+  -o, --out DIR              Output directory (default: <model>-TFQ, or <model>-TFQ3/TFQ4/TFQ5)
+  --tier NAME                TFQ tier or grade: ultra|pro|balanced|compact|micro|nano|max|45|40|35|30|25|20|15|tfq-45
+  --format FMT               Engine selector: tfq (v5 trellis, default for tfq) | tfq5 | tfq4 | tfq3
   --family NAME              auto | generic | moe | qwen27 | flashnext | glm | inkling2 | ernie (default: auto)
-  --profile PROFILE          Bit profile: 4b | 3.5b | 3b | 5b (default: 4b; ERNIE: 3b | 4b | 5b)
-  --bits N                   Uniform bit width: TFQ5 1.5|2|2.5|3|3.5|4|4.5|5; TFQ4 2|2.25; TFQ3 3|4|5
-  --quality MODE             TFQ5 trellis search quality: exact | fast (default: exact)
-  --eq MODE                  TFQ5 block equalization: none | signs | sinkhorn (default: sinkhorn)
-  --hessian-dir DIR          Optional calibration Hessian directory (for TFQ5/LDLQ quantization)
-  --target-bpw F             TFQ5 0.5 bpw knapsack target bits per weight (e.g. 2.5)
-  --target-gib GB            Fit total checkpoint into GB via sensitivity allocation
-  --mixed-rowblk             TFQ5 per-128-row-block mixed widths (FLAG_PER_ROWBLK_RATE)
-  --rate-plan JSON           TFQ5 precomputed tfq5_rate_plan.json from `tfq3 knapsack`
-  --min-bits F / --max-bits  TFQ5 knapsack rate clamp bounds (default: 1.5 .. 5.0)
-  --polish / --no-polish     TFQ5 2-step coordinate-descent scale polish (default ON for sinkhorn/Hessian)
-  --moe-mode MODE            TFQ5 MoE heat mode: heat43525 | uniform | heat4325 | heat35325 | heat43 | heat32
-  --proj-bits G,U,D          TFQ5 MoE per-projection bits (e.g. 2.5,2.5,3.0)
-  --down-boost               TFQ5 MoE +0.5 bpw boost on down projections
-  --layers S E               TFQ5 MoE layer range [S..E]
-  --max-experts N            TFQ5 MoE cap on experts per layer
-  --fit auto|GB              Auto-size to local GPU memory budget (or explicit GB)
+  --profile PROFILE          Tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)
+  --bits N                   Explicit density: 1.5|2|2.25|2.5|3|3.5|4|4.5|5 (or use --tier)
+  --quality MODE             TFQ trellis search quality: exact | fast (default: exact)
+  --eq MODE                  TFQ block equalization: none | signs | sinkhorn (default: sinkhorn)
+  --hessian-dir DIR          Optional calibration Hessian directory (for LDLQ quantization)
+  --target-bpw F             TFQ 0.5-step knapsack target density (e.g. 2.5)
+  --target-gib GB            Fit total checkpoint into GB via sensitivity allocation (accepts 512 or 512g)
+  --mixed-rowblk             TFQ per-128-row-block mixed widths (FLAG_PER_ROWBLK_RATE)
+  --rate-plan JSON           TFQ precomputed tfq5_rate_plan.json from knapsack
+  --min-bits F / --max-bits  TFQ knapsack rate clamp bounds (default: 1.5 .. 5.0)
+  --polish / --no-polish     TFQ 2-step coordinate-descent scale polish (default ON for sinkhorn/Hessian)
+  --moe-mode MODE            TFQ MoE heat mode: uniform | heat43525 | heat4325 | heat35325 | heat43 | heat32
+  --proj-bits G,U,D          TFQ MoE per-projection densities (e.g. 2.5,2.5,3.0)
+  --down-boost               TFQ MoE +0.5 boost on down projections
+  --layers S E               TFQ MoE layer range [S..E]
+  --max-experts N            TFQ MoE cap on experts per layer
+  --fit auto|GB              Auto-size to local GPU memory budget (or explicit e.g. 512g)
   --residual MODE            Qwen3.8-27B residual precision: auto | bf16 | q8 (default: auto)
-  --head-bits N              lm_head bits: TFQ3 0|4|5 (default: 4); TFQ4 0|2|2.25; TFQ5 0|1.5..5 (default: 0)
+  --head-bits N              lm_head density: 0|1.5..5 (default: 0 for TFQ v5, 4 for legacy TFQ3)
   --ple-bits N               Qwen3.8-Flash-Next PLE bits: 3 | 4 (default: 3)
   --quantize-vision          Also quantize vision tower linears (generic converter)
   --quantize-drafter         Quantize standalone DFlash2 / DSpine drafter checkpoint
   --quantize-embed           Also quantize embed_tokens table (generic converter)
-  --table-kind KIND          TFQ4 codebook: trained (kind=0) | e8p (kind=2, 2.0b) | e8p1024 (kind=3, 2.25b)
-  --max-shard-gib GB         Max TFQ4/TFQ5 shard size in GiB (default: 3.4)
+  --table-kind KIND          Legacy TFQ4 codebook: trained (kind=0) | e8p (kind=2) | e8p1024 (kind=3)
+  --max-shard-gib GB         Max shard size in GiB (default: 3.4)
   --trace FILE               Optional trace-guided HeatAlloc routing counts (uses calibration counts)
-  --glm-mode MODE            GLM MoE bit mode: heat43 | heat443 | uniform4 | uniform3 | heat432 | heat42 | heat43225 | uniform2 | uniform225
-  --inkling2-mode MODE       Inkling-2 MoE bit mode: uniform3 | heat43 | heat443 | heat543 | uniform4 | heat432 | heat42 | heat43225 | uniform2 | uniform225
-  --keep-nonmoe-bf16         GLM: skip nonmoe.tffpw quantization so attention/shared/head stay full-precision
-  --nonmoe-model DIR         Optional 8-bit source for GLM nonmoe.tffpw
+  --glm-mode MODE            Legacy TFQ3 GLM MoE bit mode
+  --inkling2-mode MODE       Legacy TFQ3 Inkling-2 MoE bit mode
+  --keep-nonmoe-bf16         GLM: skip nonmoe quantization so attention/shared/head stay full-precision
+  --nonmoe-model DIR         Optional 8-bit source for GLM nonmoe
   --skip-existing            Resume MoE conversion, skipping finished shards
   --no-pull, --no-download   Fail instead of pulling an uncached Hugging Face repo id
   --dry-run                  Print the resolved conversion plan without running it
 
-Pull Options (`tfq3 pull`):
-  --profile NAME|GB          Named preset (ultra|high|balanced|home|compact|tiny), rate (3.0b), or GiB budget (24g)
+Pull Options (${CLI_NAME} pull):
+  --tier, --profile SPEC     Tier (ultra|pro|balanced|compact|micro), grade (45|40|25), or budget (512g)
   --node R/N                 Optional 128-aligned Tensor Parallel shard for rank R of N (e.g. 0/2, 1/2)
   -o, --out DIR              Output checkpoint directory
   --workers N                Concurrent HTTP Range workers (default: 8)
 
 Examples:
-  tfq3 Qwen/Qwen3.8-27B
-  tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --bits 2.5 --quality exact --eq sinkhorn
-  tfq3 pull org/model-tfq5 --profile 24g --node 0/2 --out ./rank0-tfq5
-  tfq3 profile-build ./model-tfq5-superrepo
-  tfq3 meta-llama/Llama-3.1-8B-Instruct --target-gib 4.5
-  tfq3 Qwen/Qwen2.5-1.5B --bits 2 --quantize-embed
-  tfq3 inspect -v ./Qwen3.8-27B-TFQ3
+  ${CLI_NAME} /path/to/GLM-5.3-FP8 --tier ultra
+  ${CLI_NAME} meta-llama/Llama-3.1-8B-Instruct --tier compact --mixed-rowblk
+  ${CLI_NAME} pull TensorFold/GLM-5.3-TFQ --tier ultra --out ./GLM-5.3-TFQ-Ultra
+  ${CLI_NAME} pull TensorFold/GLM-5.3-TFQ --tier 512g --node 0/2 --out ./rank0
+  ${CLI_NAME} inspect -v ./GLM-5.3-TFQ
 EOF
 }
 
@@ -353,12 +361,40 @@ run_cmd() {
     fi
 }
 
+resolve_tfq_tier() {
+    local raw
+    raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    raw="${raw#tfq-}"
+    raw="${raw#tfq_}"
+    case "$raw" in
+        max|50)                echo "5.0" ;;
+        ultra|45)              echo "4.5" ;;
+        pro|high|40)           echo "4.0" ;;
+        balanced|mid|35)       echo "3.5" ;;
+        home|30)               echo "3.0" ;;
+        compact|25)            echo "2.5" ;;
+        micro|tiny|20)         echo "2.0" ;;
+        nano|15)               echo "1.5" ;;
+        *)                     return 1 ;;
+    esac
+}
+
+strip_gib_suffix() {
+    local raw
+    raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    raw="${raw%gib}"
+    raw="${raw%gb}"
+    raw="${raw%g}"
+    echo "$raw"
+}
+
 run_convert() {
     local model_arg=""
     local out_dir=""
-    local format_opt=""
+    local format_opt="${TFQ_DEFAULT_FORMAT:-}"
     local family="auto"
     local profile="4b"
+    local tier_opt=""
     local bits_override=""
     local quality_mode=""
     local eq_mode=""
@@ -399,15 +435,16 @@ run_convert() {
         case "$1" in
             -h|--help) usage; exit 0 ;;
             -o|--out) [ $# -ge 2 ] || die "--out requires a directory"; out_dir="$2"; shift 2 ;;
-            --format) [ $# -ge 2 ] || die "--format requires tfq3|tfq4|tfq5"; format_opt="$2"; shift 2 ;;
+            --tier) [ $# -ge 2 ] || die "--tier requires ultra|pro|balanced|compact|micro|nano|max|45|40|35|30|25|20|15"; tier_opt="$2"; shift 2 ;;
+            --format) [ $# -ge 2 ] || die "--format requires tfq|tfq5|tfq4|tfq3"; format_opt="$2"; shift 2 ;;
             --family) [ $# -ge 2 ] || die "--family requires a value"; family="$2"; shift 2 ;;
-            --profile) [ $# -ge 2 ] || die "--profile requires 4b|3.5b|3b|5b"; profile="$2"; shift 2 ;;
+            --profile) [ $# -ge 2 ] || die "--profile requires a tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)"; profile="$2"; shift 2 ;;
             --bits) [ $# -ge 2 ] || die "--bits requires 1.5|2|2.25|2.5|3|3.5|4|4.5|5"; bits_override="$2"; shift 2 ;;
             --quality) [ $# -ge 2 ] || die "--quality requires exact|fast"; quality_mode="$2"; shift 2 ;;
             --eq) [ $# -ge 2 ] || die "--eq requires none|signs|sinkhorn"; eq_mode="$2"; shift 2 ;;
             --hessian-dir) [ $# -ge 2 ] || die "--hessian-dir requires a directory"; hessian_dir="$2"; shift 2 ;;
             --target-bpw) [ $# -ge 2 ] || die "--target-bpw requires a number (e.g. 2.5)"; target_bpw="$2"; shift 2 ;;
-            --target-gib) [ $# -ge 2 ] || die "--target-gib requires GB"; target_gib="$2"; shift 2 ;;
+            --target-gib) [ $# -ge 2 ] || die "--target-gib requires GB (e.g. 512 or 512g)"; target_gib="$(strip_gib_suffix "$2")"; shift 2 ;;
             --mixed-rowblk) mixed_rowblk=1; shift ;;
             --rate-plan) [ $# -ge 2 ] || die "--rate-plan requires a JSON path"; rate_plan="$2"; shift 2 ;;
             --min-bits) [ $# -ge 2 ] || die "--min-bits requires 1.5..5.0"; min_bits="$2"; shift 2 ;;
@@ -419,7 +456,7 @@ run_convert() {
             --down-boost) down_boost=1; shift ;;
             --layers) [ $# -ge 3 ] || die "--layers requires S E"; moe_layer_s="$2"; moe_layer_e="$3"; shift 3 ;;
             --max-experts) [ $# -ge 2 ] || die "--max-experts requires N"; max_experts="$2"; shift 2 ;;
-            --fit) [ $# -ge 2 ] || die "--fit requires auto or GB"; fit_mode="$2"; shift 2 ;;
+            --fit) [ $# -ge 2 ] || die "--fit requires auto or GB (e.g. 512g)"; fit_mode="$2"; [ "$fit_mode" != "auto" ] && fit_mode="$(strip_gib_suffix "$fit_mode")"; shift 2 ;;
             --residual) [ $# -ge 2 ] || die "--residual requires auto|bf16|q8"; residual="$2"; shift 2 ;;
             --head-bits) [ $# -ge 2 ] || die "--head-bits requires 0|1.5..5"; head_bits="$2"; head_bits_set=1; shift 2 ;;
             --ple-bits) [ $# -ge 2 ] || die "--ple-bits requires 3|4"; ple_bits="$2"; shift 2 ;;
@@ -449,7 +486,18 @@ run_convert() {
     done
 
     [ -n "$model_arg" ] || { usage >&2; exit 2; }
-    case "$format_opt" in ""|tfq3|tfq4|tfq5) ;; *) die "invalid --format '${format_opt}' (expected tfq3, tfq4, or tfq5)" ;; esac
+    [ "$format_opt" = "tfq" ] && format_opt="tfq5"
+    case "$format_opt" in ""|tfq3|tfq4|tfq5) ;; *) die "invalid --format '${format_opt}' (expected tfq, tfq5, tfq4, or tfq3)" ;; esac
+    if [ -n "$tier_opt" ]; then
+        local tier_rate
+        tier_rate="$(resolve_tfq_tier "$tier_opt")" || die "invalid --tier '${tier_opt}' (expected ultra|pro|balanced|compact|micro|nano|max or grade 45|40|35|30|25|20|15)"
+        bits_override="$tier_rate"
+        [ -z "$format_opt" ] && format_opt="tfq5"
+    elif [ -z "$bits_override" ] && tier_rate="$(resolve_tfq_tier "$profile" 2>/dev/null)"; then
+        bits_override="$tier_rate"
+        tier_opt="$profile"
+        [ -z "$format_opt" ] && format_opt="tfq5"
+    fi
     case "$quality_mode" in ""|exact|fast) ;; *) die "invalid --quality '${quality_mode}' (expected exact or fast)" ;; esac
     case "$eq_mode" in ""|none|signs|sinkhorn) ;; *) die "invalid --eq '${eq_mode}' (expected none, signs, or sinkhorn)" ;; esac
     case "$bits_override" in ""|1.5|2|2.0|2.25|225|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) ;; *) die "invalid --bits '${bits_override}' (expected 1.5, 2, 2.25, 2.5, 3, 3.5, 4, 4.5, or 5)" ;; esac
@@ -513,7 +561,13 @@ run_convert() {
 
     local fmt_tag="TFQ3"
     [ "$is_tfq4" -eq 1 ] && fmt_tag="TFQ4"
-    [ "$is_tfq5" -eq 1 ] && fmt_tag="TFQ5"
+    if [ "$is_tfq5" -eq 1 ]; then
+        if [ "$CLI_NAME" = "tfq" ]; then
+            fmt_tag="TFQ"
+        else
+            fmt_tag="TFQ5"
+        fi
+    fi
     if [ -z "$out_dir" ]; then
         out_dir="$(default_out_dir "$model_arg" "$from_repo" "$fmt_tag")"
     else
@@ -648,7 +702,14 @@ run_convert() {
             local tfq5_bits="${bits_override:-2.5}"
             local tfq5_quality="${quality_mode:-exact}"
             local tfq5_eq="${eq_mode:-signs}"
-            local tfq5_moe_mode="${moe_mode:-heat43525}"
+            local tfq5_moe_mode="${moe_mode:-}"
+            if [ -z "$tfq5_moe_mode" ]; then
+                if [ -n "$bits_override" ]; then
+                    tfq5_moe_mode="uniform"
+                else
+                    tfq5_moe_mode="heat43525"
+                fi
+            fi
             local conv_bin
             if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$lib_dir/tfq5-moe-convert${suffix}" ]; then
                 conv_bin="$lib_dir/tfq5-moe-convert${suffix}"
@@ -824,7 +885,7 @@ case "$1" in
         exit 0
         ;;
     -V|--version|version)
-        echo "tfq3 ${TFQ3_VERSION}"
+        echo "${CLI_NAME} ${TFQ3_VERSION}"
         exit 0
         ;;
     doctor)

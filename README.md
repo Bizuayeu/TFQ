@@ -2,15 +2,26 @@
   <img src="assets/tfq3-header.png" alt="TensorFold TFQ3 — 3 · 4 · 5-Bit Vector Quantization for Metal and CUDA" width="100%">
 </p>
 
-# TFQ — TensorFold Native Quantization (`TFQ5`, `TFQ4` & `TFQ3`)
+# TFQ — TensorFold Native Quantization
 
-**Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Standalone PyTorch / Hugging Face / vLLM & TensorFold**
+**Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Single-Repo HTTP Range Pull · PyTorch / Hugging Face / vLLM & TensorFold**
 
-- **NEW (`v4.1.0`) — `TFQ5` (Weyl Golden-Angle 16-Bit Gaussian Trellis, `1.5–5.0 bpw` Uniform & Per-128-Row-Block Mixed Widths):** 3-instruction decode (`w = lut2048[(state * 0x61C88647u) >> 21]`), `FLAG_PER_ROWBLK_RATE` `0.5 bpw` Hessian-KL knapsack + 2-step scale polish, frontier MoE converter (Inkling-2, GLM-5.3, FlashNext), direct `m16n8k16` & FP8 `m16n8k32` Tensor Core kernels on CUDA (0 spills), Split-K & `BM=64` NAX kernels on Apple Silicon Metal, native `--hessian-dir` Block-16 LDLQ + Sinkhorn `su/sv`, and single-repo multi-profile HTTP Range TP pulling (`tfq3 pull` / `tensorfold pull --tfq5` with `XXH64`). **Beats EXLR8 on every level (`100%` win rate on full-vocab fp64 KL across all 34 runs):**
-  - **Frontier 8B (`Meta-Llama-3.1-8B-Instruct`, all 224 linears):** at `2.500 bpw` K-FAC mixed, TFQ5 `{2.0, 2.5, 3.0}` cuts exact `128k`-vocab KL **`-17.02%`**, ΔPPL **`-8.54%`**, Top-1 **`+0.98 pp`** vs EXLR8 `{2, 3}` (plus `-4.27%` KL / `-3.19%` ΔPPL at `2.0b` and `-8.19%` KL at `3.0b`).
-  - **`Qwen2.5-1.5B` (all 196 linears):** at `2.500 bpw` K-FAC mixed, TFQ5 `{2.0, 2.5, 3.0}` cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ5 2.50b` beats EXLR8 `{2, 3, 4}` mixed); uniform integer wins `-12.0%` ΔPPL at `2.0b`, `-9.1%` at `3.0b`, **`-39.1%` at `4.0b`**.
-  - **GPU Speed & Live Serving:** **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max), live `Meta-Llama-3.1-8B` `2.50b` mixed at **`50.3 tok/s`** on Apple M5 Max, and full NVIDIA CUDA FP16/FP8 + fused MoE + `--tp 2/4/8` (`cos = 1.0000000`, up to `380.3 GB/s` / `32.11 TFLOPS` FP8 on GB10). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
-- **`TFQ3`** (*3-, 4-, and 5-bit* data-free vector quantization, mixed-bit per layer/expert) and **`TFQ4-E8P`** (`2.001 bpw` 256-entry & `2.251 bpw` 1024-entry True QuIP# $E_8 + \frac{1}{4}$ lattices, standalone or mixed with `4b/3b` TFQ3 in hybrid hot/cold MoE shards).
+**TFQ** (powered by the v5 Weyl Golden-Angle 16-bit Gaussian trellis engine, with legacy v3/v4 checkpoints supported transparently) gives every model clean quality tiers and automatic hardware-memory fitting — **without "4-bit" guesswork**:
+
+| Tier | Alias / Grade | Positioning | Typical Density |
+|---|---|---|---|
+| **TFQ Ultra** | `ultra` · `45` · `tfq-45` | Studio reference — virtually indistinguishable from FP8/BF16 | `4.5` |
+| **TFQ Pro** | `pro` · `40` · `tfq-40` | Flagship sweet spot — near-lossless with huge KV headroom | `4.0` |
+| **TFQ Balanced** | `balanced` · `35` / `30` | Fast daily driver + massive context | `3.5 / 3.0` |
+| **TFQ Compact** | `compact` · `25` · `tfq-25` | High-density hero tier (per-128-row-block mixed) | `2.5` |
+| **TFQ Micro** | `micro` · `20` · `tfq-20` | Maximum compression | `2.0` |
+| **Auto-Fit RAM** | `512g` · `256g` · `128g` · `24g` | Pulls ONLY the exact HTTP Range bytes that fit your machine (`--node R/N` for TP) | adaptive |
+
+- **Beats EXLR8 on every level (`100%` win rate on exact `fp64` full-vocab KL across all 34 runs):**
+  - **Frontier 8B (`Meta-Llama-3.1-8B-Instruct`, all 224 linears):** **TFQ Compact (`2.5` mixed)** cuts exact `128k`-vocab KL **`-17.02%`**, ΔPPL **`-8.54%`**, Top-1 **`+0.98 pp`** vs EXLR8 `{2, 3}` (plus `-4.27%` KL / `-3.19%` ΔPPL at `Micro` and `-8.19%` KL at `3.0`).
+  - **`Qwen2.5-1.5B` (all 196 linears):** **TFQ Compact (`2.5` mixed)** cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ-25` beats EXLR8 `{2, 3, 4}` mixed); **TFQ Pro (`4.0`)** cuts ΔPPL **`-39.1%`** & KL **`-10.2%`** vs EXLR8.
+  - **GPU Speed & Live Serving:** **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max), live `Meta-Llama-3.1-8B` **TFQ Compact** at **`50.3 tok/s`** on Apple M5 Max, and full NVIDIA CUDA FP16 `m16n8k16` & FP8 `m16n8k32` + fused MoE + `--tp 2/4/8` (`0` spills, `cos = 1.0000000`, up to `380.3 GB/s` / `32.11 TFLOPS` FP8 on GB10). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
+- **Backward Compatibility:** Legacy `TFQ3` (`3/4/5b` vector quantization) and `TFQ4-E8P` (`2.001 / 2.251 bpw` True QuIP# $E_8 + \frac{1}{4}$ lattices) remain supported via `tfq --format tfq3|tfq4` and `tfq3`.
 
 > **One Checkpoint Format, Byte-Identical Conversion Across Platforms:**
 > The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all **20/20** TFQ5 dense + mixed-rowblk + MoE and **11/11** TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
@@ -37,17 +48,19 @@ curl -fsSL https://raw.githubusercontent.com/ashhart/TFQ/main/install.sh | bash
 ### 2. Convert any Safetensors model (or fit to your exact RAM/VRAM budget)
 
 ```bash
-# TFQ5 Weyl Golden-Angle Trellis (1.5–5.0 bpw uniform, per-128-row-block mixed & frontier MoE)
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2.5 --eq sinkhorn                                  # 2.5 bpw exact 65k Viterbi
-tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --target-bpw 2.5 --mixed-rowblk --polish   # 0.5 bpw mixed knapsack + CD polish
-tfq3 /path/to/Inkling-2-Mini --format tfq5 --family inkling2 --moe-mode heat43525              # frontier TFQ5 MoE
-tfq3 pull org/model-tfq5 --profile 96g --node 0/2 --out ./rank0                                # HTTP Range TP pull + XXH64
+# TFQ — pick a quality tier (ultra, pro, balanced, compact, micro) or your RAM budget (512g, 256g, 128g)
+tfq /path/to/GLM-5.3-FP8 --tier ultra                                           # TFQ Ultra (4.5 studio reference, ~408 GiB on 512 GB Studio)
+tfq /path/to/GLM-5.3-FP8 --tier pro                                             # TFQ Pro (4.0 flagship sweet spot, ~366 GiB)
+tfq meta-llama/Llama-3.1-8B-Instruct --tier compact --mixed-rowblk --polish     # TFQ Compact (2.5 per-block mixed + CD polish)
+tfq /path/to/Inkling-2-Mini --family inkling2 --moe-mode heat43525              # frontier TFQ MoE
 
-# Convert any model (defaults to 4-bit TFQ3 into ./<ModelName>-TFQ3)
+# Single-repo HTTP Range pull — pull by tier, grade (45/40/25), or your machine's RAM + TP rank
+tfq pull TensorFold/GLM-5.3-TFQ --tier ultra --out ./GLM-5.3-TFQ-Ultra
+tensorfold pull TensorFold/GLM-5.3-TFQ --tfq 512g --node 0/2 --dir ./rank0
+
+# Legacy TFQ3 / TFQ4-E8P workflows remain fully supported:
 tfq3 Qwen/Qwen3.8-27B
 tfq3 meta-llama/Llama-3.1-8B-Instruct --target-gib 5.0
-
-# Auto-fit to this machine's available GPU memory (data-free mixed 3b/4b/5b sensitivity planner)
 tfq3 /path/to/any-safetensors-model --fit auto
 
 # Quantize vision encoders, speculative drafters, embeddings, or 2.001 / 2.251 bpw TFQ4-E8P

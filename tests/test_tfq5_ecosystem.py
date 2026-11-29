@@ -919,3 +919,97 @@ def test_cli_tfq5_flags_and_eval_compare_exlr8() -> None:
         raw[off_w + 8] ^= 0x01
         shard_p.write_bytes(raw)
         assert tfq3_eval.main(["--checkpoint", str(pulled_dir), "--inspect-only"]) == 2
+
+
+def test_unified_tfq_cli_and_tiers() -> None:
+    bin_tfq = os.path.join(REPO_ROOT, "bin", "tfq")
+    ver = subprocess.run([bin_tfq, "--version"], capture_output=True, text=True, check=True)
+    assert ver.stdout.strip().startswith("tfq ")
+    hlp = subprocess.run([bin_tfq, "--help"], capture_output=True, text=True, check=True)
+    assert "ultra" in hlp.stdout and "pro" in hlp.stdout and "compact" in hlp.stdout
+
+    with tempfile.TemporaryDirectory(prefix="tfq_tiers_") as tmp:
+        src_dir = Path(tmp) / "fake-llama"
+        src_dir.mkdir()
+        (src_dir / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+
+        for tier, exp_bits in [
+            ("ultra", "4.5"),
+            ("tfq-45", "4.5"),
+            ("45", "4.5"),
+            ("pro", "4.0"),
+            ("40", "4.0"),
+            ("balanced", "3.5"),
+            ("compact", "2.5"),
+            ("micro", "2.0"),
+            ("max", "5.0"),
+        ]:
+            proc = subprocess.run(
+                [bin_tfq, str(src_dir), "--tier", tier, "--dry-run"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "tfq5-convert" in proc.stdout
+            assert f"--bits {exp_bits}" in proc.stdout
+
+        # MoE model with --tier ultra -> uniform 4.5 on tfq5-moe-convert
+        moe_dir = Path(tmp) / "fake-glm"
+        moe_dir.mkdir()
+        (moe_dir / "config.json").write_text(json.dumps({"model_type": "glm_moe_dsa"}), encoding="utf-8")
+        proc_moe = subprocess.run(
+            [bin_tfq, str(moe_dir), "--tier", "ultra", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "tfq5-moe-convert" in proc_moe.stdout
+        assert "--bits 4.5" in proc_moe.stdout
+        assert "--mode uniform" in proc_moe.stdout
+
+        # Multi-tier pull via `tfq pull --tier ultra|pro|tfq-45|40|micro|512g`
+        rng = np.random.default_rng(777)
+        pwv5_bytes = Path(PWV5_CANON).read_bytes()
+        lut_u16, _ = tfq5_ref.parse_pwv5_bytes(pwv5_bytes)
+        repo_dir = Path(tmp) / "multi-repo"
+        repo_dir.mkdir()
+        (repo_dir / "pw_v5_tables.bin").write_bytes(pwv5_bytes)
+        (repo_dir / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+        for r2, tag in [(4, "2.0b"), (8, "4.0b"), (9, "4.5b")]:
+            td = repo_dir / f"tier-{tag}"
+            td.mkdir()
+            _write_tfp5_from_specs(
+                str(td / "tfq5-00001-of-00001.tffp5"),
+                [
+                    ("model.layers.0.self_attn.q_proj", 128, 128, r2),
+                    ("model.layers.0.mlp.gate_proj", 128, 128, r2),
+                ],
+                lut_u16,
+                rng,
+            )
+        manifest = tfq_profiles.build_profiles_manifest(repo_dir)
+        assert set(["max", "ultra", "pro", "high", "balanced", "compact", "micro", "tiny"]).issubset(
+            set(manifest["profiles"].keys())
+        )
+        for spec, exp_q, exp_g in [
+            ("ultra", 9, 9),
+            ("tfq-ultra", 9, 9),
+            ("45", 9, 9),
+            ("tfq-45", 9, 9),
+            ("pro", 9, 8),   # pro keeps MLP at 4.0 and boosts attn to 4.5
+            ("40", 8, 8),    # grade 40 is uniform 4.0 across all tensors
+            ("micro", 4, 4),
+            ("20", 4, 4),
+        ]:
+            alloc, _ = tfq_profiles.resolve_profile_allocation(manifest, spec)
+            assert alloc["model.layers.0.self_attn.q_proj"] == exp_q, f"spec={spec} got {alloc}"
+            assert alloc["model.layers.0.mlp.gate_proj"] == exp_g, f"spec={spec} got {alloc}"
+
+        out_ultra = Path(tmp) / "pulled-ultra"
+        subprocess.run(
+            [bin_tfq, "pull", f"file://{repo_dir}", "--tier", "ultra", "--out", str(out_ultra)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert (out_ultra / "pull_receipt.json").is_file()

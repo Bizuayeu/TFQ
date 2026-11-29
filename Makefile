@@ -247,18 +247,21 @@ test-tfq5-cuda: $(BUILD)/tfq5-cuda-bench
 install: all
 	@mkdir -p "$(BINDIR)" "$(LIBDIR)"
 	@install -m 0755 bin/tfq3 "$(BINDIR)/tfq3"
+	@install -m 0755 bin/tfq "$(BINDIR)/tfq"
 	@install -m 0755 $(BUILD)/tfq3-inspect $(BUILD)/tfq3-qwen27-package "$(LIBDIR)/"
 	@install -m 0644 src/converters/flashnext/package.py "$(LIBDIR)/flashnext_package.py"
+	@install -m 0644 tools/tfq_profiles.py "$(LIBDIR)/tfq_profiles.py"
+	@install -m 0644 tools/tfq5_knapsack.py "$(LIBDIR)/tfq5_knapsack.py"
 ifeq ($(UNAME_S),Darwin)
 	@install -m 0755 $(BUILD)/tfq3-generic-convert $(BUILD)/tfq3-qwen27-convert $(BUILD)/tfq3-flashnext-convert $(BUILD)/tfq3-glm-convert $(BUILD)/tfq3-inkling2-convert $(BUILD)/tfq4-convert $(BUILD)/tfq5-convert $(BUILD)/tfq5-moe-convert "$(LIBDIR)/"
 	@install -m 0644 $(BUILD)/tfq3-generic-convert.metallib $(BUILD)/tfq3-qwen27-convert.metallib $(BUILD)/tfq3-flashnext-convert.metallib $(BUILD)/tfq3-glm-convert.metallib $(BUILD)/tfq3-inkling2-convert.metallib $(BUILD)/tfq4-convert.metallib $(BUILD)/tfq5-convert.metallib $(BUILD)/tfq5-moe-convert.metallib "$(LIBDIR)/"
 else
 	@install -m 0755 $(BUILD)/tfq3-generic-convert-cuda $(BUILD)/tfq3-qwen27-convert-cuda $(BUILD)/tfq3-flashnext-convert-cuda $(BUILD)/tfq3-glm-convert-cuda $(BUILD)/tfq3-inkling2-convert-cuda $(BUILD)/tfq3-ernie-convert-cuda $(BUILD)/tfq4-convert-cuda $(BUILD)/tfq5-convert-cuda $(BUILD)/tfq5-moe-convert-cuda $(BUILD)/tfq3-cuda-test "$(LIBDIR)/"
 endif
-	@echo "Installed tfq3 -> $(BINDIR)/tfq3 (runtime binaries in $(LIBDIR))"
+	@echo "Installed tfq & tfq3 -> $(BINDIR)/ (runtime binaries in $(LIBDIR))"
 
 uninstall:
-	rm -f "$(BINDIR)/tfq3"
+	rm -f "$(BINDIR)/tfq" "$(BINDIR)/tfq3"
 	rm -rf "$(LIBDIR)"
 
 clean:

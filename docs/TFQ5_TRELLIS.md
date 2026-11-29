@@ -1,6 +1,17 @@
-# TFQ5 — Weyl Golden-Angle 16-Bit Gaussian Trellis (`1.5 – 5.0 bpw`)
+# TFQ — Weyl Golden-Angle 16-Bit Gaussian Trellis (`v5` Engine)
 
-**TFQ5** (`PWV5` v5 + `TFP5` v5, `v4.1.0`) is TensorFold's next-generation trellis quantization format. It beats **EXLR8** (E4M3 MCG circular trellis) on **every level**: **uniform & per-128-row-block mixed-width quality per bit** (verified on both `Qwen2.5-1.5B` and frontier 8B `Meta-Llama-3.1-8B-Instruct`), **Apple Silicon Metal decode & prefill speed** (`18/18` wins), **NVIDIA CUDA Tensor Core serving** (direct FP16 `m16n8k16` & Hopper/Blackwell FP8 `m16n8k32` prefill, 0 spills), **half-bit rate granularity (`1.5 / 2.5 / 3.5 / 4.5 / 5.0 bpw`)**, **frontier MoE conversion & fused serving** (Inkling-2, GLM-5.3, FlashNext), **multi-GPU/multi-node Tensor Parallel (`--tp 2/4/8`)**, **single-repo HTTP Range multi-profile pulling (`tfq3 pull` & `tensorfold pull --tfq5`)**, and **standalone PyTorch / MPS / CUDA / vLLM ecosystem**.
+**TFQ** (`PWV5` v5 + `TFP5` v5, shipped in `v4.1.0`) is TensorFold's flagship quantization format, exposed through clean quality tiers (**TFQ Ultra**, **TFQ Pro**, **TFQ Balanced**, **TFQ Compact**, **TFQ Micro**), codec grades (`45` / `40` / `35` / `25` / `20`), and automatic hardware-memory fitting (`512g` / `256g` / `128g` / `24g`).
+
+| Tier | CLI / Pull Aliases | Density | Positioning |
+|---|---|---|---|
+| **TFQ Ultra** | `ultra` · `45` · `tfq-45` | `4.5` | Studio reference — virtually indistinguishable from FP8/BF16 |
+| **TFQ Pro** | `pro` · `40` · `tfq-40` · `high` | `4.0` | Flagship sweet spot — near-lossless with big KV headroom |
+| **TFQ Balanced** | `balanced` · `35` · `30` · `home` | `3.5 / 3.0` | Fast daily driver + massive context |
+| **TFQ Compact** | `compact` · `25` · `tfq-25` | `2.5` | High-density hero tier (`-17.0%` KL vs EXLR8 on 8B) |
+| **TFQ Micro** | `micro` · `20` · `tfq-20` · `tiny` | `2.0` | Maximum compression |
+| **Auto-Fit RAM** | `512g` · `256g` · `128g` · `24g` | adaptive | Pulls ONLY the exact HTTP Range bytes that fit your box (`--node R/N` for TP) |
+
+It beats **EXLR8** (E4M3 MCG circular trellis) on **every level**: **uniform & per-128-row-block mixed-width quality per bit** (verified on both `Qwen2.5-1.5B` and frontier 8B `Meta-Llama-3.1-8B-Instruct`), **Apple Silicon Metal decode & prefill speed** (`18/18` wins), **NVIDIA CUDA Tensor Core serving** (direct FP16 `m16n8k16` & Hopper/Blackwell FP8 `m16n8k32` prefill, 0 spills), **half-bit rate granularity (`1.5 / 2.5 / 3.5 / 4.5 / 5.0 bpw`)**, **frontier MoE conversion & fused serving** (Inkling-2, GLM-5.3, FlashNext), **multi-GPU/multi-node Tensor Parallel (`--tp 2/4/8`)**, **single-repo HTTP Range multi-profile pulling (`tfq pull` & `tensorfold pull --tfq`)**, and **standalone PyTorch / MPS / CUDA / vLLM ecosystem**.
 
 ---
 

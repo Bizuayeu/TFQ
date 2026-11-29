@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Unified `tfq` CLI entrypoint — defaults to the TFQ v5 golden-angle trellis engine
+# with quality tiers (ultra, pro, balanced, compact, micro) and hardware-envelope fitting.
+set -euo pipefail
+
+SELF_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+BIN_DIR="$(dirname "$SELF_REAL")"
+export TFQ_CLI_NAME="tfq"
+export TFQ_DEFAULT_FORMAT="tfq5"
+exec "${BIN_DIR}/tfq3" "$@"

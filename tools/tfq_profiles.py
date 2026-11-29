@@ -59,7 +59,23 @@ TFQ5_VALID_RATES_X2 = (3, 4, 5, 6, 7, 8, 9, 10)
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 _GIB_SPEC_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(?:g|gb|gib)$", re.IGNORECASE)
 _RATE_SPEC_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(?:b|bpw)$", re.IGNORECASE)
+_GRADE_SPEC_RE = re.compile(r"^(?:tfq[-_]?)?(15|20|25|30|35|40|45|50)$", re.IGNORECASE)
+_TIER_PREFIX_RE = re.compile(r"^tfq[-_]", re.IGNORECASE)
 _HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}/[A-Za-z0-9._-]{1,96}(?:@[A-Za-z0-9._/-]+)?$")
+
+_PRESET_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
+    "max": ("ultra",),
+    "ultra": ("max", "pro", "high"),
+    "pro": ("high",),
+    "high": ("pro",),
+    "balanced": ("home",),
+    "mid": ("balanced", "home"),
+    "home": ("balanced",),
+    "compact": ("micro", "tiny"),
+    "micro": ("tiny",),
+    "tiny": ("micro",),
+    "nano": ("micro", "tiny"),
+}
 
 _RESIDUAL_FILENAMES = {
     "config.json",
@@ -312,14 +328,21 @@ def _parse_gib_budget(profile: str) -> Optional[float]:
 
 
 def _parse_uniform_rate_x2(profile: str) -> Optional[int]:
-    m = _RATE_SPEC_RE.match(profile.strip())
+    s = profile.strip()
+    mg = _GRADE_SPEC_RE.match(s)
+    if mg:
+        grade = int(mg.group(1))
+        r2 = grade // 5  # 15->3 (1.5), 25->5 (2.5), 40->8 (4.0), 45->9 (4.5), 50->10 (5.0)
+        if r2 in TFQ5_VALID_RATES_X2:
+            return r2
+    m = _RATE_SPEC_RE.match(s)
     if not m:
         return None
     bpw = float(m.group(1))
     r2 = int(round(bpw * 2.0))
     if r2 in TFQ5_VALID_RATES_X2 and abs(bpw * 2.0 - r2) < 1e-6:
         return r2
-    raise ValueError(f"Unsupported uniform TFQ5 rate {profile!r} (valid: 1.5b..5.0b in 0.5b steps)")
+    raise ValueError(f"Unsupported uniform TFQ rate {profile!r} (valid: 15..50 / 1.5b..5.0b in 0.5 steps)")
 
 
 def _inspect_tfp5_shard_for_manifest(
@@ -608,11 +631,14 @@ def _build_default_presets(available_rates_x2: list[int]) -> dict[str, dict[str,
         }
         return {
             "mixed": dict(mixed_spec),
+            "max": dict(mixed_spec),
             "ultra": dict(mixed_spec),
+            "pro": dict(mixed_spec),
             "high": dict(mixed_spec),
             "balanced": dict(mixed_spec),
             "home": dict(mixed_spec),
             "compact": dict(mixed_spec),
+            "micro": dict(mixed_spec),
             "tiny": dict(mixed_spec),
         }
 
@@ -626,55 +652,61 @@ def _build_default_presets(available_rates_x2: list[int]) -> dict[str, dict[str,
         higher = [r for r in uni_rates if r >= base + delta]
         return higher[0] if higher else hi
 
-    compact_base = _clamp_rate(5) if hi >= 5 else lo  # ~2.5b
-    balanced_base = _clamp_rate(6) if hi >= 6 else hi  # ~3.0b
-    high_base = _clamp_rate(8) if hi >= 8 else hi  # ~4.0b
+    compact_base = _clamp_rate(5) if hi >= 5 else lo  # ~2.5
+    balanced_base = _clamp_rate(6) if hi >= 6 else hi  # ~3.0 / 3.5
+    pro_base = _clamp_rate(8) if hi >= 8 else hi  # ~4.0
+    ultra_base = 9 if 9 in uni_rates else hi  # ~4.5 studio reference (or highest tier <= 4.5)
+
+    pro_spec = {
+        "description": f"TFQ Pro flagship quality (~{pro_base / 2.0:.1f} with boundary/attn boost)",
+        "default_rate_x2": pro_base,
+        "role_rates_x2": {
+            "head": _step_up(pro_base, 1),
+            "attn": _step_up(pro_base, 1),
+            "down": pro_base,
+            "gate": pro_base,
+            "up": pro_base,
+        },
+        "boundary_boost_x2": 1,
+    }
+    balanced_spec = {
+        "description": f"TFQ Balanced quality/size (~{balanced_base / 2.0:.1f}, attn/down/boundary boosted)",
+        "default_rate_x2": balanced_base,
+        "role_rates_x2": {
+            "head": _step_up(balanced_base, 2),
+            "attn": _step_up(balanced_base, 1),
+            "down": _step_up(balanced_base, 1),
+            "gate": balanced_base,
+            "up": balanced_base,
+        },
+        "boundary_boost_x2": 1,
+    }
+    micro_spec = {
+        "description": f"TFQ Micro maximum compression ({lo / 2.0:.1f})",
+        "default_rate_x2": lo,
+        "role_rates_x2": {},
+        "boundary_boost_x2": 0,
+    }
 
     presets: dict[str, dict[str, Any]] = {
-        "ultra": {
-            "description": f"Maximum quality across all tensors ({hi / 2.0:.1f} bpw)",
+        "max": {
+            "description": f"TFQ Max highest available density ({hi / 2.0:.1f})",
             "default_rate_x2": hi,
             "role_rates_x2": {},
             "boundary_boost_x2": 0,
         },
-        "high": {
-            "description": f"High quality (~{high_base / 2.0:.1f} bpw with boundary/attn boost)",
-            "default_rate_x2": high_base,
-            "role_rates_x2": {
-                "head": _step_up(high_base, 1),
-                "attn": _step_up(high_base, 1),
-                "down": high_base,
-                "gate": high_base,
-                "up": high_base,
-            },
-            "boundary_boost_x2": 1,
+        "ultra": {
+            "description": f"TFQ Ultra studio reference quality ({ultra_base / 2.0:.1f})",
+            "default_rate_x2": ultra_base,
+            "role_rates_x2": {},
+            "boundary_boost_x2": 0,
         },
-        "balanced": {
-            "description": f"Balanced quality/size (~{balanced_base / 2.0:.1f} bpw, attn/down/boundary boosted)",
-            "default_rate_x2": balanced_base,
-            "role_rates_x2": {
-                "head": _step_up(balanced_base, 2),
-                "attn": _step_up(balanced_base, 1),
-                "down": _step_up(balanced_base, 1),
-                "gate": balanced_base,
-                "up": balanced_base,
-            },
-            "boundary_boost_x2": 1,
-        },
-        "home": {
-            "description": f"Home workstation preset (alias of balanced, ~{balanced_base / 2.0:.1f} bpw)",
-            "default_rate_x2": balanced_base,
-            "role_rates_x2": {
-                "head": _step_up(balanced_base, 2),
-                "attn": _step_up(balanced_base, 1),
-                "down": _step_up(balanced_base, 1),
-                "gate": balanced_base,
-                "up": balanced_base,
-            },
-            "boundary_boost_x2": 1,
-        },
+        "pro": dict(pro_spec),
+        "high": dict(pro_spec),
+        "balanced": dict(balanced_spec),
+        "home": dict(balanced_spec),
         "compact": {
-            "description": f"Compact memory footprint (~{compact_base / 2.0:.1f} bpw, attn/down preserved)",
+            "description": f"TFQ Compact high-density tier (~{compact_base / 2.0:.1f}, attn/down preserved)",
             "default_rate_x2": lo,
             "role_rates_x2": {
                 "head": _step_up(compact_base, 1),
@@ -685,12 +717,8 @@ def _build_default_presets(available_rates_x2: list[int]) -> dict[str, dict[str,
             },
             "boundary_boost_x2": 1,
         },
-        "tiny": {
-            "description": f"Smallest footprint across all tensors ({lo / 2.0:.1f} bpw)",
-            "default_rate_x2": lo,
-            "role_rates_x2": {},
-            "boundary_boost_x2": 0,
-        },
+        "micro": dict(micro_spec),
+        "tiny": dict(micro_spec),
     }
     if has_mixed:
         presets["mixed"] = {
@@ -1058,12 +1086,17 @@ def resolve_profile_allocation(
         return chosen, {"mode": "uniform", "profile": prof, "avg_bpw": uni_r2 / 2.0}
 
     presets: dict[str, Any] = manifest.get("profiles") or {}
-    key = prof.lower()
+    key = _TIER_PREFIX_RE.sub("", prof.lower())
+    if key not in presets:
+        for alt in _PRESET_FALLBACK_ALIASES.get(key, ()):
+            if alt in presets:
+                key = alt
+                break
     if key not in presets:
         known = sorted(presets.keys())
         raise ValueError(
-            f"Unknown profile {profile!r}. Choose a named preset ({', '.join(known)}), "
-            f"a uniform rate (e.g. '3.0b'), or a GiB budget (e.g. '24g')."
+            f"Unknown profile {profile!r}. Choose a tier ({', '.join(known)}), "
+            f"a codec grade (e.g. '45', 'tfq-40', '25'), a rate ('3.0b'), or a memory budget ('512g')."
         )
     spec = presets[key]
     prefer_mixed = bool(spec.get("prefer_mixed", False))
@@ -1831,9 +1864,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_build.add_argument("-o", "--out", default=None, help="Output manifest path (default: <repo_dir>/tfq_profiles.json)")
     p_build.add_argument("--no-block-hashes", action="store_true", help="Omit per-128x128 block XXH64 array")
 
-    p_pull = sub.add_parser("pull", help="Pull a TFQ5 profile & optional TP rank over HTTP Range with XXH64 verification")
+    p_pull = sub.add_parser("pull", help="Pull a TFQ tier, grade, or memory budget & optional TP rank over HTTP Range with XXH64 verification")
     p_pull.add_argument("repo", help="HF repo id (org/name[@rev]), http(s):// URL, file:// URL, or local directory")
-    p_pull.add_argument("--profile", default="balanced", help="Preset (ultra|high|balanced|home|compact|tiny), uniform rate (3.0b), or GiB budget (24g)")
+    p_pull.add_argument(
+        "--tier",
+        "--profile",
+        dest="profile",
+        default="balanced",
+        help="Quality tier (ultra|pro|balanced|compact|micro|max), codec grade (45|40|35|25|20), rate (3.0b), or memory budget (512g)",
+    )
     p_pull.add_argument("--node", default=None, help="Optional TP rank/world slice, e.g. '0/2' or '1/2'")
     p_pull.add_argument("-o", "--out", required=True, help="Output checkpoint directory")
     p_pull.add_argument("--workers", type=int, default=8, help="Concurrent Range download workers (default: 8)")

@@ -20,6 +20,8 @@ eval = ["torch>=2.3", "transformers>=4.44", "safetensors>=0.4", "datasets>=2.18"
 vllm = ["torch>=2.3", "vllm>=0.6"]
 
 [project.scripts]
+tfq-eval = "tfq3:eval_main"
+tfq-pull = "tfq3:pull_main"
 tfq3-eval = "tfq3:eval_main"
 tfq3-pull = "tfq3:pull_main"
 

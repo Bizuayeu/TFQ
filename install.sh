@@ -88,21 +88,22 @@ echo "==> Installing tfq3 into ${PREFIX}..."
 make -C "$SRC_DIR" install PREFIX="$PREFIX" ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 
 echo ""
-echo "Installed: ${PREFIX}/bin/tfq3"
-"${PREFIX}/bin/tfq3" doctor || true
+echo "Installed: ${PREFIX}/bin/tfq (and tfq3 compatibility alias)"
+"${PREFIX}/bin/tfq" doctor || true
 case ":${PATH}:" in
     *":${PREFIX}/bin:"*)
         ;;
     *)
         echo ""
-        echo "Add ${PREFIX}/bin to your PATH to run 'tfq3' from anywhere:"
+        echo "Add ${PREFIX}/bin to your PATH to run 'tfq' from anywhere:"
         echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
         ;;
 esac
 echo ""
 echo "Get started:"
-echo "  tfq3 Qwen/Qwen3.8-27B"
-echo "  tfq3 Qwen/Qwen2.5-1.5B --bits 2 --quantize-embed"
+echo "  tfq meta-llama/Llama-3.1-8B-Instruct --tier pro"
+echo "  tfq /path/to/GLM-5.3-FP8 --tier ultra"
+echo "  tfq pull TensorFold/GLM-5.3-TFQ --profile ultra"
 }
 
 main "$@"
