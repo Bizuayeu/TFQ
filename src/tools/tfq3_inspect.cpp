@@ -1,6 +1,7 @@
-// Zero-dependency TFQ3 / TFQ4 binary shard validator and inspector.
+// Zero-dependency TFQ3 / TFQ4 / TFQ5 binary shard validator and inspector.
 // Supports pw_v3_tables.bin ("PWV3"), pw_v4_e8p_tables.bin ("PWV4"),
-// dense/non-MoE shards ("TFPN"), MoE shards ("TFPW"), and 2-bit E8P shards ("TFP4").
+// pw_v5_tables.bin ("PWV5"), dense/non-MoE shards ("TFPN"), MoE shards ("TFPW"),
+// 2-bit E8P shards ("TFP4"), and 1.5..5.0 bpw Trellis shards ("TFP5").
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 #include "../converters/tfq_xxh64.hpp"
+#include "../converters/tfq5/tfq5_format.hpp"
 
 static constexpr uint32_t MAGIC_PWV3 = 0x33565750u;
 static constexpr uint32_t MAGIC_PWV4 = 0x34565750u;
@@ -552,6 +554,217 @@ static bool inspect_tfp4(const std::string& path, bool verbose, std::unordered_s
     return true;
 }
 
+static bool inspect_pwv5(const std::string& path) {
+    uint64_t sz = file_size(path);
+    if (sz != tfq5::ALIGN_16K) {
+        fprintf(stderr, "FAIL %s: expected %zu bytes for PWV5 (got %llu)\n",
+                path.c_str(), tfq5::ALIGN_16K, (unsigned long long)sz);
+        return false;
+    }
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { fprintf(stderr, "FAIL %s: cannot open\n", path.c_str()); return false; }
+    tfq5::PwV5Tables t{};
+    bool ok = (fread(&t, 1, sizeof(t), f) == sizeof(t));
+    fclose(f);
+    if (!ok) { fprintf(stderr, "FAIL %s: short read\n", path.c_str()); return false; }
+    if (t.magic != tfq5::MAGIC_PWV5 || t.version != tfq5::FORMAT_VER) {
+        fprintf(stderr, "FAIL %s: bad PWV5 magic/version (0x%08x v%u)\n", path.c_str(), t.magic, t.version);
+        return false;
+    }
+    if (t.lut_size != tfq5::LUT_SIZE || t.mul_const != tfq5::MUL_CONST ||
+        t.seed_init != tfq5::SEED_INIT || t.lut_shift != tfq5::LUT_SHIFT) {
+        fprintf(stderr, "FAIL %s: unsupported PWV5 params (lut=%u mul=0x%08x seed=0x%04x shift=%u)\n",
+                path.c_str(), t.lut_size, t.mul_const, t.seed_init, t.lut_shift);
+        return false;
+    }
+    const uint64_t got_payload = tfq_xxh64::hash(&t.lut_fp16[0], sizeof(t.lut_fp16) + sizeof(t.lut_e4m3));
+    if (got_payload != t.payload_xxh64) {
+        fprintf(stderr, "FAIL %s: PWV5 payload XXH64 mismatch (got 0x%016llx, expected 0x%016llx)\n",
+                path.c_str(), (unsigned long long)got_payload, (unsigned long long)t.payload_xxh64);
+        return false;
+    }
+    for (size_t i = 0; i < tfq5::LUT_SIZE; ++i) {
+        if (!f16_is_finite(t.lut_fp16[i])) {
+            fprintf(stderr, "FAIL %s: non-finite PWV5 lut_fp16[%zu] (0x%04x)\n", path.c_str(), i, t.lut_fp16[i]);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < tfq5::LUT_SIZE / 2; ++i) {
+        if (t.lut_fp16[i] != static_cast<uint16_t>(t.lut_fp16[tfq5::LUT_SIZE - 1 - i] ^ 0x8000u)) {
+            fprintf(stderr, "FAIL %s: PWV5 lut_fp16 not strictly antisymmetric at %zu\n", path.c_str(), i);
+            return false;
+        }
+    }
+    const uint64_t file_xxh = tfq_xxh64::hash(&t, sizeof(t));
+    printf("OK   %-42s PWV5 v%u | %llu bytes | 2048 fp16+e4m3 | xxh64=0x%016llx\n",
+           path.c_str(), t.version, (unsigned long long)sz, (unsigned long long)file_xxh);
+    return true;
+}
+
+static bool extract_tfp5_name(const char raw[56], std::string& out) {
+    size_t len = 0;
+    while (len < 56 && raw[len] != '\0') ++len;
+    if (len == 0 || len == 56) return false;
+    out.assign(raw, len);
+    return true;
+}
+
+static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_set<std::string>* seen_names) {
+    uint64_t sz = file_size(path);
+    if (sz < sizeof(tfq5::Tfp5Header)) { fprintf(stderr, "FAIL %s: too small\n", path.c_str()); return false; }
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { fprintf(stderr, "FAIL %s: cannot open\n", path.c_str()); return false; }
+    tfq5::Tfp5Header h{};
+    if (fread(&h, sizeof(h), 1, f) != 1) { fclose(f); fprintf(stderr, "FAIL %s: short read\n", path.c_str()); return false; }
+    if (h.magic != tfq5::MAGIC_TFP5 || h.version != tfq5::FORMAT_VER ||
+        (h.off_scales % ALIGN_16K) != 0 || (h.off_su_sv % ALIGN_16K) != 0 ||
+        (h.off_weights % ALIGN_16K) != 0 || (sz % ALIGN_16K) != 0) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: bad TFP5 header or 16 KiB alignment\n", path.c_str());
+        return false;
+    }
+    uint64_t meta_bytes = (uint64_t)h.num_tensors * sizeof(tfq5::Tfp5TensorMeta);
+    uint64_t sc_bytes = 0, w_bytes = 0;
+    if (!checked_bytes(h.total_scale_halfs, 2ULL, sc_bytes) ||
+        !checked_bytes(h.total_weight_words, 4ULL, w_bytes) ||
+        h.off_meta < sizeof(tfq5::Tfp5Header) ||
+        !check_range(h.off_meta, meta_bytes, h.off_scales) ||
+        !check_range(h.off_scales, sc_bytes, h.off_su_sv) ||
+        h.off_su_sv > h.off_weights ||
+        !check_range(h.off_weights, w_bytes, sz)) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: TFP5 section overlap or truncation\n", path.c_str());
+        return false;
+    }
+    const uint64_t susv_cap_halfs = (h.off_weights - h.off_su_sv) / 2ULL;
+
+    std::vector<tfq5::Tfp5TensorMeta> metas(h.num_tensors);
+    if (fseeko(f, static_cast<off_t>(h.off_meta), SEEK_SET) != 0 ||
+        (h.num_tensors > 0 && fread(metas.data(), sizeof(tfq5::Tfp5TensorMeta), h.num_tensors, f) != h.num_tensors)) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: short read on TFP5 metadata\n", path.c_str());
+        return false;
+    }
+
+    std::unordered_set<std::string> local_seen;
+    uint64_t params_total = 0;
+    uint64_t rate_cnt[11] = {};
+    double rate_snr[11] = {};
+    uint64_t total_susv_used = 0;
+
+    for (const auto& m : metas) {
+        std::string tname;
+        if (!extract_tfp5_name(m.name, tname)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: empty or unterminated TFP5 tensor name\n", path.c_str());
+            return false;
+        }
+        if (!local_seen.insert(tname).second || (seen_names && !seen_names->insert(tname).second)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: duplicate TFP5 tensor name '%s'\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (!std::isfinite(m.snr_db)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: non-finite SNR for TFP5 tensor %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (m.R == 0 || m.C == 0 || (m.R % 128u) || (m.C % 128u) ||
+            !check_orig_dim(m.orig_R, m.R) || !check_orig_dim(m.orig_C, m.C)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: invalid TFP5 tensor dims %s [%u,%u]\n", path.c_str(), tname.c_str(), m.R, m.C);
+            return false;
+        }
+        const bool per_rowblk = (m.flags & tfq5::FLAG_PER_ROWBLK_RATE) != 0u;
+        if (!per_rowblk) {
+            if (!tfq5::valid_rate_x2(m.rate_x2)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: invalid TFP5 rate_x2=%u on %s\n", path.c_str(), m.rate_x2, tname.c_str());
+                return false;
+            }
+            uint64_t exp_w = tfq5::tensor_u32_words(m.R, m.C, m.rate_x2);
+            if (m.word_count != exp_w) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: TFP5 word_count mismatch on %s (got %llu, expected %llu)\n",
+                        path.c_str(), tname.c_str(), (unsigned long long)m.word_count, (unsigned long long)exp_w);
+                return false;
+            }
+        }
+        uint64_t exp_sc = (uint64_t)(m.R / 128u) * (m.C / 128u);
+        if (!check_range(m.word_off, m.word_count, h.total_weight_words) ||
+            !check_range((uint64_t)m.sc_off, exp_sc, h.total_scale_halfs)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: out-of-bounds TFP5 tensor %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if ((m.flags & tfq5::FLAG_HAS_SU) != 0u) {
+            if (m.su_off == tfq5::NO_VEC || !check_range((uint64_t)m.su_off, m.C, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 su vector on %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            total_susv_used += m.C;
+        }
+        if ((m.flags & tfq5::FLAG_HAS_SV) != 0u) {
+            if (m.sv_off == tfq5::NO_VEC || !check_range((uint64_t)m.sv_off, m.R, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 sv vector on %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            total_susv_used += m.R;
+        }
+        uint64_t got_xxh = 0ULL;
+        uint64_t slice_off = 0ULL, slice_len = 0ULL;
+        if (!checked_bytes(m.word_off, 4ULL, slice_off) ||
+            !checked_bytes(m.word_count, 4ULL, slice_len) ||
+            !tfq_xxh64::hash_file_slice(f, h.off_weights + slice_off, slice_len, got_xxh)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: short read during TFP5 XXH64 verification of %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (got_xxh != m.weight_xxh64) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: TFP5 XXH64 mismatch on %s (got 0x%016llx, expected 0x%016llx)\n",
+                    path.c_str(), tname.c_str(), (unsigned long long)got_xxh, (unsigned long long)m.weight_xxh64);
+            return false;
+        }
+
+        params_total += (uint64_t)m.R * m.C;
+        if (m.rate_x2 <= 10u) {
+            rate_cnt[m.rate_x2]++;
+            rate_snr[m.rate_x2] += m.snr_db;
+        }
+        if (verbose) {
+            uint32_t orig_r = m.orig_R ? m.orig_R : m.R;
+            uint32_t orig_c = m.orig_C ? m.orig_C : m.C;
+            const char* eq_tag = ((m.flags & (tfq5::FLAG_HAS_SU | tfq5::FLAG_HAS_SV)) != 0u) ? "+su/sv" : "";
+            if (orig_r != m.R || orig_c != m.C) {
+                printf("  %-52s [%6u, %5u] (pad %ux%u) %.1fb%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), orig_r, orig_c, m.R, m.C, m.rate_x2 * 0.5, eq_tag, m.snr_db,
+                       (unsigned long long)m.weight_xxh64);
+            } else {
+                printf("  %-52s [%6u, %5u] %.1fb%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), m.R, m.C, m.rate_x2 * 0.5, eq_tag, m.snr_db,
+                       (unsigned long long)m.weight_xxh64);
+            }
+        }
+    }
+    fclose(f);
+
+    double bpw = params_total
+        ? (double)(h.total_weight_words * 32ULL + h.total_scale_halfs * 16ULL + total_susv_used * 16ULL) / (double)params_total
+        : 0.0;
+    printf("OK   %-42s TFP5 v%u | %3u tensors | %6.3f GiB | %.3f bpw |",
+           path.c_str(), h.version, h.num_tensors, (double)sz / (double)(1ULL << 30), bpw);
+    for (uint32_t r2 = 3u; r2 <= 10u; ++r2) {
+        if (rate_cnt[r2]) {
+            printf(" %.1fb:%llu(%.2fdB)", r2 * 0.5, (unsigned long long)rate_cnt[r2], rate_snr[r2] / rate_cnt[r2]);
+        }
+    }
+    printf(" [XXH64 verified]\n");
+    return true;
+}
+
 static bool inspect_file(const std::string& path, bool verbose, std::unordered_set<std::string>* seen_names) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) { fprintf(stderr, "FAIL %s: cannot open\n", path.c_str()); return false; }
@@ -561,9 +774,11 @@ static bool inspect_file(const std::string& path, bool verbose, std::unordered_s
     if (n != 1) { fprintf(stderr, "FAIL %s: empty file\n", path.c_str()); return false; }
     if (magic == MAGIC_PWV3) return inspect_tables(path);
     if (magic == MAGIC_PWV4) return inspect_pwv4(path);
+    if (magic == tfq5::MAGIC_PWV5) return inspect_pwv5(path);
     if (magic == MAGIC_TFPN) return inspect_tfpn(path, verbose, seen_names);
     if (magic == MAGIC_TFPW) return inspect_tfpw(path);
     if (magic == MAGIC_TFP4) return inspect_tfp4(path, verbose, seen_names);
+    if (magic == tfq5::MAGIC_TFP5) return inspect_tfp5(path, verbose, seen_names);
     fprintf(stderr, "FAIL %s: unknown magic 0x%08x\n", path.c_str(), magic);
     return false;
 }
@@ -578,7 +793,7 @@ int main(int argc, char** argv) {
         else targets.push_back(a);
     }
     if (targets.empty()) {
-        fprintf(stderr, "Usage: %s [-v|--verbose] <shard.tffpw | shard.tffp4 | pw_v3_tables.bin | pw_v4_e8p_tables.bin | checkpoint_dir> [...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-v|--verbose] <shard.tffpw | shard.tffp4 | shard.tffp5 | pw_v*_tables.bin | checkpoint_dir> [...]\n", argv[0]);
         return 1;
     }
     bool all_ok = true;
@@ -589,15 +804,17 @@ int main(int argc, char** argv) {
             std::vector<std::string> files;
             while (auto* ent = readdir(d)) {
                 std::string nm = ent->d_name;
-                if (nm == "pw_v3_tables.bin" || nm == "pw_v4_e8p_tables.bin" ||
-                    (nm.size() > 6 && (nm.substr(nm.size() - 6) == ".tffpw" || nm.substr(nm.size() - 6) == ".tffp4"))) {
+                if (nm == "pw_v3_tables.bin" || nm == "pw_v4_e8p_tables.bin" || nm == "pw_v5_tables.bin" ||
+                    (nm.size() > 6 && (nm.substr(nm.size() - 6) == ".tffpw" ||
+                                       nm.substr(nm.size() - 6) == ".tffp4" ||
+                                       nm.substr(nm.size() - 6) == ".tffp5"))) {
                     files.push_back(t + "/" + nm);
                 }
             }
             closedir(d);
             std::sort(files.begin(), files.end());
             if (files.empty()) {
-                fprintf(stderr, "FAIL %s: no TFQ3/TFQ4 table or shard files found\n", t.c_str());
+                fprintf(stderr, "FAIL %s: no TFQ3/TFQ4/TFQ5 table or shard files found\n", t.c_str());
                 return 1;
             }
             std::unordered_set<std::string> dir_seen;

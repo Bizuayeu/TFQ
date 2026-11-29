@@ -9,10 +9,12 @@ Xcode, zero C++ extension build step, zero BF16 weight expansion in unified memo
 """
 from __future__ import annotations
 
+import math
 import os
 from functools import lru_cache
-from typing import Optional
+from typing import Optional, Sequence, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -522,3 +524,337 @@ def tfq4_linear_mps(
     y_out = y_pad[:, :orig_r] if orig_r < pad_r else y_pad
     orig_shape[-1] = orig_r
     return y_out.reshape(orig_shape).to(dtype=x.dtype)
+
+
+# ============================================================================
+# TFQ5 (Weyl Golden-Angle 16-bit Gaussian Trellis, 1.5..5.0 bpw)
+# Pure-PyTorch / Apple Silicon MPS / CUDA / CPU vectorized engine — ZERO C++ build!
+# ============================================================================
+
+TFQ5_LUT_SIZE = 2048
+TFQ5_LUT_SHIFT = 21
+TFQ5_MUL_CONST = 0x61C88647
+TFQ5_SEED_INIT = 0x5A5A
+TFQ5_VALID_RATES_X2 = (3, 4, 5, 6, 7, 8, 9, 10)
+
+_TFQ5_FWHT128_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+_TFQ5_EXTRACT_CACHE: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_tfq5_fwht128_matrix(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Return cached orthonormal 128x128 Sylvester Hadamard matrix (symmetric: H == H^T == H^-1)."""
+    key = (str(device), dtype)
+    cached = _TFQ5_FWHT128_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = np.array([[1.0]], dtype=np.float64)
+    while h.shape[0] < 128:
+        h = np.block([[h, h], [h, -h]])
+    h = (h / math.sqrt(128.0)).astype(np.float32)
+    t = torch.from_numpy(h).to(device=device, dtype=dtype)
+    _TFQ5_FWHT128_CACHE[key] = t
+    return t
+
+
+def _get_tfq5_extract_tables(rate_x2: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Precompute 256-entry `(h_idx, rshift)` tables in row-major `[16, 16]` `(out_r, in_c)` order
+    for exact bit-window extraction of all 256 MMA-native trellis states in a 16x16 tile.
+    """
+    if rate_x2 not in TFQ5_VALID_RATES_X2:
+        raise ValueError(f"Invalid TFQ5 rate_x2={rate_x2}, expected one of {TFQ5_VALID_RATES_X2}")
+    key = (str(device), rate_x2)
+    cached = _TFQ5_EXTRACT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    k_even = rate_x2 // 2
+    h_idx = np.empty(256, dtype=np.int64)
+    rshift = np.empty(256, dtype=np.int64)
+    for p in range(256):
+        l = p >> 3
+        j = p & 7
+        out_r = (l >> 2) + 8 * (j >> 2)
+        in_c = 2 * (l & 3) + (j & 1) + 8 * ((j >> 1) & 1)
+        bit_start = (p // 2) * rate_x2 + (k_even if (p % 2 == 0) else rate_x2)
+        h = bit_start >> 4
+        s = bit_start & 15
+        flat_pos = out_r * 16 + in_c
+        h_idx[flat_pos] = h
+        rshift[flat_pos] = 16 - s
+
+    h_t = torch.from_numpy(h_idx).to(device=device)
+    r_t = torch.from_numpy(rshift).to(device=device)
+    _TFQ5_EXTRACT_CACHE[key] = (h_t, r_t)
+    return h_t, r_t
+
+
+def _extract_tfq5_lut_f32(lut_f16: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Normalize `[2048]` fp16/fp32 LUT or raw 16,384-byte `PWV5` uint8 buffer into `[2048]` fp32 on `device`."""
+    if lut_f16.dtype == torch.uint8 and lut_f16.numel() == 16384:
+        raw = lut_f16.detach().cpu().numpy()
+        arr = np.frombuffer(raw[64 : 64 + 4096].tobytes(), dtype="<f2").astype(np.float32)
+        return torch.from_numpy(arr).to(device=device, dtype=torch.float32)
+    if lut_f16.numel() != TFQ5_LUT_SIZE:
+        raise ValueError(f"TFQ5 LUT must have {TFQ5_LUT_SIZE} entries (or 16384-byte PWV5), got {lut_f16.numel()}")
+    return lut_f16.reshape(TFQ5_LUT_SIZE).to(device=device, dtype=torch.float32)
+
+
+def _decode_tfq5_q_chunk(
+    words_chunk: torch.Tensor,
+    scales_chunk: torch.Tensor,
+    lut_f32: torch.Tensor,
+    br_count: int,
+    nbc: int,
+    rate_x2: int,
+) -> torch.Tensor:
+    """
+    Vectorized decode of `[br_count, nbc]` 128x128 super-blocks -> `Q_scaled [br_count, nbc, 128, 128]` fp32.
+    Bit-exact against `reference/tfq5_trellis.py:decode_tile_fp16` across all 8 rates 1.5..5.0 bpw.
+    """
+    device = words_chunk.device
+    tw = 4 * rate_x2
+    n_tiles = br_count * nbc * 64
+    h_idx, rshift = _get_tfq5_extract_tables(rate_x2, device)
+
+    # Convert uint32 bit patterns (stored as int32 or uint32) to big-endian 16-bit halfwords in int64
+    w32 = words_chunk.reshape(n_tiles, tw)
+    if w32.dtype != torch.int32:
+        if w32.dtype == torch.uint32:
+            w32 = w32.view(torch.int32)
+        else:
+            w32 = w32.to(torch.int32)
+    hi = ((w32 >> 16) & 0xFFFF).to(torch.int64)
+    lo = (w32 & 0xFFFF).to(torch.int64)
+    hw = torch.stack((hi, lo), dim=-1).reshape(n_tiles, 2 * tw)
+
+    seed_col = torch.full((n_tiles, 1), TFQ5_SEED_INIT, dtype=torch.int64, device=device)
+    zero_col = torch.zeros((n_tiles, 1), dtype=torch.int64, device=device)
+    H = torch.cat((seed_col, hw, zero_col), dim=1)  # [n_tiles, 2*tw + 2]
+
+    h_hi = H[:, h_idx]
+    h_lo = H[:, h_idx + 1]
+    pair = (h_hi << 16) | h_lo
+    states = (pair >> rshift) & 0xFFFF
+    lut_idx = ((states * TFQ5_MUL_CONST) & 0xFFFFFFFF) >> TFQ5_LUT_SHIFT
+
+    q_tiles = lut_f32[lut_idx].view(br_count, nbc, 8, 8, 16, 16)
+    # 64 tiles per 128x128 super-block are tc8-major: dim2=tc8, dim3=tr8, dim4=out_r, dim5=in_c
+    q_blk = q_tiles.permute(0, 1, 3, 4, 2, 5).reshape(br_count, nbc, 128, 128)
+    sc = scales_chunk.to(device=device, dtype=torch.float32).reshape(br_count, nbc, 1, 1)
+    return q_blk * sc
+
+
+def tfq5_dequantize(
+    words_i32: torch.Tensor,
+    scales_f16: torch.Tensor,
+    lut_f16: torch.Tensor,
+    rate_x2: Union[int, Sequence[int], torch.Tensor],
+    pad_r: int,
+    pad_c: int,
+    *,
+    orig_r: Optional[int] = None,
+    orig_c: Optional[int] = None,
+    su_f16: Optional[torch.Tensor] = None,
+    sv_f16: Optional[torch.Tensor] = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """
+    Pure-PyTorch vectorized TFQ5 dequantization on CPU, Apple Silicon MPS, or CUDA.
+    Reconstructs `W = diag(sv) @ H_128 @ (S_blk * Q_trellis) @ H_128^T @ diag(su)`
+    for all 8 rates (`rate_x2` in `3..10` -> `1.5..5.0 bpw`) or per-128-row-block mixed rates.
+    Matches `reference/tfq5_trellis.py:dequantize_tfq5_matrix` to < 1e-4 fp32 error.
+    """
+    if (pad_r % 128) != 0 or (pad_c % 128) != 0 or pad_r <= 0 or pad_c <= 0:
+        raise ValueError(f"pad_r ({pad_r}) and pad_c ({pad_c}) must be positive multiples of 128")
+
+    device = words_i32.device
+    nbr, nbc = pad_r // 128, pad_c // 128
+    lut_f32 = _extract_tfq5_lut_f32(lut_f16, device)
+    h128 = _get_tfq5_fwht128_matrix(device, torch.float32)
+    words_flat = words_i32.reshape(-1)
+    scales_2d = scales_f16.reshape(nbr, nbc)
+
+    W_pad = torch.empty((pad_r, pad_c), dtype=torch.float32, device=device)
+
+    if isinstance(rate_x2, (list, tuple, torch.Tensor)):
+        rates = [int(r) for r in (rate_x2.tolist() if isinstance(rate_x2, torch.Tensor) else rate_x2)]
+        if len(rates) != nbr:
+            raise ValueError(f"Per-rowblk rate_x2 length {len(rates)} != pad_r/128 ({nbr})")
+        w_cur = 0
+        for br, r_x2 in enumerate(rates):
+            bw = nbc * 256 * r_x2
+            q_blk = _decode_tfq5_q_chunk(
+                words_flat[w_cur : w_cur + bw],
+                scales_2d[br : br + 1],
+                lut_f32,
+                1,
+                nbc,
+                r_x2,
+            )
+            w_cur += bw
+            w_blk = torch.matmul(torch.matmul(h128, q_blk), h128)
+            W_pad[128 * br : 128 * (br + 1)] = w_blk.squeeze(0).permute(1, 0, 2).reshape(128, pad_c)
+    else:
+        r_x2 = int(rate_x2)
+        if r_x2 not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid TFQ5 rate_x2={r_x2}, expected one of {TFQ5_VALID_RATES_X2}")
+        rowblk_words = nbc * 256 * r_x2
+        if words_flat.numel() < nbr * rowblk_words:
+            raise ValueError(
+                f"words_i32 too small for TFQ5 [{pad_r}, {pad_c}] rate_x2={r_x2}: "
+                f"{words_flat.numel()} < {nbr * rowblk_words}"
+            )
+        chunk_br = max(1, min(nbr, 64 // max(1, nbc)))
+        for br0 in range(0, nbr, chunk_br):
+            br1 = min(nbr, br0 + chunk_br)
+            cnt = br1 - br0
+            w_slice = words_flat[br0 * rowblk_words : br1 * rowblk_words]
+            q_blk = _decode_tfq5_q_chunk(w_slice, scales_2d[br0:br1], lut_f32, cnt, nbc, r_x2)
+            w_blk = torch.matmul(torch.matmul(h128, q_blk), h128)
+            W_pad[128 * br0 : 128 * br1] = w_blk.permute(0, 2, 1, 3).reshape(cnt * 128, pad_c)
+
+    if sv_f16 is not None:
+        sv = sv_f16.reshape(-1).to(device=device, dtype=torch.float32)
+        if sv.numel() == pad_r:
+            W_pad.mul_(sv[:, None])
+        elif orig_r is not None and sv.numel() == orig_r:
+            W_pad[:orig_r].mul_(sv[:, None])
+        else:
+            raise ValueError(f"sv_f16 length {sv.numel()} does not match pad_r={pad_r} or orig_r={orig_r}")
+
+    if su_f16 is not None:
+        su = su_f16.reshape(-1).to(device=device, dtype=torch.float32)
+        if su.numel() == pad_c:
+            W_pad.mul_(su[None, :])
+        elif orig_c is not None and su.numel() == orig_c:
+            W_pad[:, :orig_c].mul_(su[None, :])
+        else:
+            raise ValueError(f"su_f16 length {su.numel()} does not match pad_c={pad_c} or orig_c={orig_c}")
+
+    r_out = pad_r if orig_r is None else int(orig_r)
+    c_out = pad_c if orig_c is None else int(orig_c)
+    W_out = W_pad[:r_out, :c_out] if (r_out < pad_r or c_out < pad_c) else W_pad
+    return W_out.to(dtype=dtype)
+
+
+def tfq5_linear(
+    x: torch.Tensor,
+    words_i32: torch.Tensor,
+    scales_f16: torch.Tensor,
+    lut_f16: torch.Tensor,
+    rate_x2: Union[int, Sequence[int], torch.Tensor],
+    pad_r: int,
+    pad_c: int,
+    orig_r: Optional[int] = None,
+    *,
+    su_f16: Optional[torch.Tensor] = None,
+    sv_f16: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Pure-PyTorch / MPS / CUDA / CPU vectorized TFQ5 linear layer (ZERO C++ build required!).
+
+    Uses factorized 2D-FWHT-128 (`y = sv * H_128 @ (S_blk * Q_trellis) @ (H_128 @ (su * x))`)
+    with super-block row chunking so large layers never expand the full rotated weight matrix.
+    Supports ALL 8 rates (`rate_x2` in `3..10` -> `1.5..5.0 bpw`) and per-row-block mixed rates.
+    """
+    if (pad_r % 128) != 0 or (pad_c % 128) != 0 or pad_r <= 0 or pad_c <= 0:
+        raise ValueError(f"pad_r ({pad_r}) and pad_c ({pad_c}) must be positive multiples of 128")
+
+    r_out = pad_r if orig_r is None else int(orig_r)
+    orig_shape = list(x.shape)
+    orig_c = orig_shape[-1]
+    rows = x.numel() // orig_c
+    if rows == 0:
+        orig_shape[-1] = r_out
+        return torch.empty(orig_shape, device=x.device, dtype=x.dtype)
+
+    device = x.device
+    nbr, nbc = pad_r // 128, pad_c // 128
+    h128 = _get_tfq5_fwht128_matrix(device, torch.float32)
+    lut_f32 = _extract_tfq5_lut_f32(lut_f16, device)
+    words_flat = words_i32.to(device=device).reshape(-1)
+    scales_2d = scales_f16.to(device=device).reshape(nbr, nbc)
+
+    # 1. Input equalization (su) + padding to pad_c + input FWHT-128
+    x2d = x.reshape(rows, orig_c).to(dtype=torch.float32)
+    if su_f16 is not None:
+        su = su_f16.reshape(-1).to(device=device, dtype=torch.float32)
+        if su.numel() == orig_c:
+            x2d = x2d * su[None, :]
+            if orig_c < pad_c:
+                x2d = F.pad(x2d, (0, pad_c - orig_c))
+        elif su.numel() == pad_c:
+            if orig_c < pad_c:
+                x2d = F.pad(x2d, (0, pad_c - orig_c))
+            x2d = x2d * su[None, :]
+        else:
+            raise ValueError(f"su_f16 length {su.numel()} does not match orig_c={orig_c} or pad_c={pad_c}")
+    elif orig_c < pad_c:
+        x2d = F.pad(x2d, (0, pad_c - orig_c))
+
+    x_rot = torch.matmul(x2d.view(rows, nbc, 128), h128).reshape(rows, pad_c)
+    y_rot = torch.empty((rows, pad_r), dtype=torch.float32, device=device)
+
+    # 2. Chunked trellis decode + GEMM in rotated space (zero full-matrix H_128 expansion)
+    if isinstance(rate_x2, (list, tuple, torch.Tensor)):
+        rates = [int(r) for r in (rate_x2.tolist() if isinstance(rate_x2, torch.Tensor) else rate_x2)]
+        if len(rates) != nbr:
+            raise ValueError(f"Per-rowblk rate_x2 length {len(rates)} != pad_r/128 ({nbr})")
+        w_cur = 0
+        for br, r_x2 in enumerate(rates):
+            bw = nbc * 256 * r_x2
+            q_blk = _decode_tfq5_q_chunk(
+                words_flat[w_cur : w_cur + bw],
+                scales_2d[br : br + 1],
+                lut_f32,
+                1,
+                nbc,
+                r_x2,
+            )
+            w_cur += bw
+            q_mat = q_blk.squeeze(0).permute(1, 0, 2).reshape(128, pad_c)
+            y_rot[:, 128 * br : 128 * (br + 1)] = F.linear(x_rot, q_mat)
+    else:
+        r_x2 = int(rate_x2)
+        if r_x2 not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid TFQ5 rate_x2={r_x2}, expected one of {TFQ5_VALID_RATES_X2}")
+        rowblk_words = nbc * 256 * r_x2
+        if words_flat.numel() < nbr * rowblk_words:
+            raise ValueError(
+                f"words_i32 too small for TFQ5 [{pad_r}, {pad_c}] rate_x2={r_x2}: "
+                f"{words_flat.numel()} < {nbr * rowblk_words}"
+            )
+        chunk_br = max(1, min(nbr, 64 // max(1, nbc)))
+        for br0 in range(0, nbr, chunk_br):
+            br1 = min(nbr, br0 + chunk_br)
+            cnt = br1 - br0
+            w_slice = words_flat[br0 * rowblk_words : br1 * rowblk_words]
+            q_blk = _decode_tfq5_q_chunk(w_slice, scales_2d[br0:br1], lut_f32, cnt, nbc, r_x2)
+            q_mat = q_blk.permute(0, 2, 1, 3).reshape(cnt * 128, pad_c)
+            y_rot[:, 128 * br0 : 128 * br1] = F.linear(x_rot, q_mat)
+
+    # 3. Output FWHT-128 + output equalization (sv) + slice + bias
+    y_pad = torch.matmul(y_rot.view(rows, nbr, 128), h128).reshape(rows, pad_r)
+    if sv_f16 is not None:
+        sv = sv_f16.reshape(-1).to(device=device, dtype=torch.float32)
+        if sv.numel() == pad_r:
+            y_pad = y_pad * sv[None, :]
+            y_out = y_pad[:, :r_out] if r_out < pad_r else y_pad
+        elif sv.numel() == r_out:
+            y_out = (y_pad[:, :r_out] if r_out < pad_r else y_pad) * sv[None, :]
+        else:
+            raise ValueError(f"sv_f16 length {sv.numel()} does not match pad_r={pad_r} or orig_r={r_out}")
+    else:
+        y_out = y_pad[:, :r_out] if r_out < pad_r else y_pad
+
+    if bias is not None:
+        y_out = y_out + bias.to(device=device, dtype=torch.float32)
+
+    orig_shape[-1] = r_out
+    return y_out.reshape(orig_shape).to(dtype=x.dtype)
+
+
+# Alias matching tfq3_linear_mps / tfq4_linear_mps naming convention
+tfq5_linear_mps = tfq5_linear

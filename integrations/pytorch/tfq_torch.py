@@ -28,6 +28,7 @@ import torch.nn.functional as F
 try:
     from ..reference import tfq3_reference as tfq3_ref  # type: ignore
     from ..reference import tfq4_lattice as tfq4_ref  # type: ignore
+    from ..reference import tfq5_trellis as tfq5_ref  # type: ignore
 except ImportError:
     REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     _REF_DIR = os.path.join(REPO_ROOT, "reference")
@@ -35,6 +36,7 @@ except ImportError:
         sys.path.insert(0, _REF_DIR)
     import tfq3_reference as tfq3_ref
     import tfq4_lattice as tfq4_ref
+    import tfq5_trellis as tfq5_ref
 
 MAGIC_PWV4 = 0x34565750
 MAGIC_TFP4 = 0x34504654
@@ -45,10 +47,36 @@ PWV4_TABLE_TRUE_E8P = 2
 PWV4_TABLE_TRUE_E8P_1024 = 3
 PWV4_TABLE_MAX_SUPPORTED = 3
 
+MAGIC_PWV5 = 0x35565750
+MAGIC_TFP5 = 0x35504654
+TFQ5_VER = 5
+TFQ5_ALIGN_16K = 16384
+TFQ5_FLAG_HAS_SU = 1 << 0
+TFQ5_FLAG_HAS_SV = 1 << 1
+TFQ5_FLAG_PER_ROWBLK_RATE = 1 << 2
+TFQ5_NO_VEC = 0xFFFFFFFF
+TFQ5_VALID_RATES_X2 = (3, 4, 5, 6, 7, 8, 9, 10)
+
 _CUDA_EXT = None
 _CUDA_EXT_TRIED = False
 _MPS_MOD = None
 _MPS_TRIED = False
+_TFQ5_OPS = None
+
+
+def _get_tfq5_ops():
+    global _TFQ5_OPS
+    if _TFQ5_OPS is not None:
+        return _TFQ5_OPS
+    try:
+        from . import tfq_mps as _mod  # type: ignore
+    except ImportError:
+        _pt_dir = os.path.dirname(os.path.abspath(__file__))
+        if _pt_dir not in sys.path:
+            sys.path.insert(0, _pt_dir)
+        import tfq_mps as _mod  # type: ignore
+    _TFQ5_OPS = _mod
+    return _TFQ5_OPS
 
 
 def _get_cuda_ext():
@@ -467,6 +495,455 @@ class Tfq4Linear(nn.Module):
         return f"in_features={self.in_features}, out_features={self.out_features}, bits={tag}, format=TFQ4-TFP4"
 
 
+def load_pwv5_tables(path: str | os.PathLike[str] | None = None) -> tuple[np.ndarray, np.ndarray, bytes]:
+    """
+    Load and validate a 16,384-byte `PWV5` v5 canonical table binary (`pw_v5_tables.bin`).
+
+    If `path` is None, loads `reference/tables/pw_v5_tables.bin` if present or synthesizes
+    the exact canonical PWV5 tables via `reference/tfq5_trellis.py:build_pwv5_bytes()`.
+    Returns `(lut_f16 [2048] float16, lut_e4m3 [2048] uint8, raw_bytes)`.
+    """
+    if path is None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        cand = os.path.join(repo_root, "reference", "tables", "pw_v5_tables.bin")
+        raw = open(cand, "rb").read() if os.path.isfile(cand) else tfq5_ref.build_pwv5_bytes()
+    else:
+        with open(os.fspath(path), "rb") as f:
+            raw = f.read()
+    lut_u16, lut_e4m3 = tfq5_ref.parse_pwv5_bytes(raw)
+    lut_f16 = lut_u16.view(np.float16).copy()
+    return lut_f16, lut_e4m3, raw
+
+
+def read_tfp5_shard_index(shard_path: str | os.PathLike[str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse `Tfp5Header` (64B) and all `Tfp5TensorMeta` (128B) records from a `.tffp5` shard."""
+    p = os.fspath(shard_path)
+    file_size = os.path.getsize(p)
+    if file_size < 64:
+        raise ValueError(f"Truncated TFP5 header ({file_size} bytes < 64): {p}")
+    with open(p, "rb") as f:
+        hdr_raw = f.read(64)
+        (
+            magic,
+            version,
+            num_tensors,
+            flags,
+            off_meta,
+            off_scales,
+            off_su_sv,
+            off_weights,
+            total_scale_halfs,
+            total_weight_words,
+        ) = struct.unpack("<4I6Q", hdr_raw)
+        if magic != MAGIC_TFP5 or version != TFQ5_VER:
+            raise ValueError(f"Bad TFP5 header in {p}: magic=0x{magic:08x} ver={version}")
+        if (off_scales % TFQ5_ALIGN_16K) != 0 or (off_su_sv % TFQ5_ALIGN_16K) != 0 or (off_weights % TFQ5_ALIGN_16K) != 0:
+            raise ValueError(
+                f"Misaligned TFP5 16 KiB sections in {p}: "
+                f"off_scales={off_scales}, off_su_sv={off_su_sv}, off_weights={off_weights}"
+            )
+        meta_bytes = num_tensors * 128
+        if (
+            off_meta < 64
+            or off_meta + meta_bytes > off_scales
+            or off_scales + total_scale_halfs * 2 > off_su_sv
+            or off_su_sv > off_weights
+            or off_weights + total_weight_words * 4 > file_size
+        ):
+            raise ValueError(f"Invalid or overlapping TFP5 sections in {p}")
+
+        header = {
+            "magic": magic,
+            "version": version,
+            "num_tensors": num_tensors,
+            "flags": flags,
+            "off_meta": off_meta,
+            "off_scales": off_scales,
+            "off_su_sv": off_su_sv,
+            "off_weights": off_weights,
+            "total_scale_halfs": total_scale_halfs,
+            "total_weight_words": total_weight_words,
+            "file_size": file_size,
+        }
+
+        f.seek(off_meta)
+        records: list[dict[str, Any]] = []
+        for idx in range(num_tensors):
+            rec = f.read(128)
+            if len(rec) != 128:
+                raise ValueError(f"Truncated Tfp5TensorMeta at index {idx} in {p}")
+            (
+                raw_name,
+                R,
+                C,
+                orig_R,
+                orig_C,
+                rate_x2,
+                tflags,
+                sc_off,
+                su_off,
+                sv_off,
+                snr_db,
+                word_off,
+                word_count,
+                weight_xxh64,
+                block_meta_off,
+            ) = struct.unpack("<56s9If4Q", rec)
+            name = raw_name.split(b"\x00", 1)[0].decode("utf-8")
+            if not name:
+                raise ValueError(f"Empty TFP5 tensor name at index {idx} in {p}")
+            if R == 0 or C == 0 or (R % 128) != 0 or (C % 128) != 0:
+                raise ValueError(f"Invalid TFP5 padded shape ({R}, {C}) for '{name}' in {p}")
+            if rate_x2 != 0 and rate_x2 not in TFQ5_VALID_RATES_X2:
+                raise ValueError(f"Invalid TFP5 rate_x2={rate_x2} for '{name}' in {p}")
+            n_sc = (R // 128) * (C // 128)
+            if sc_off + n_sc > total_scale_halfs or word_off + word_count > total_weight_words:
+                raise ValueError(f"Out-of-bounds TFP5 offsets for '{name}' in {p}")
+            if rate_x2 != 0:
+                exp_words = (R // 128) * (C // 128) * 256 * rate_x2
+                if word_count != exp_words:
+                    raise ValueError(
+                        f"TFP5 word_count mismatch for '{name}' in {p}: {word_count} != {exp_words}"
+                    )
+            records.append(
+                {
+                    "name": name,
+                    "R": int(R),
+                    "C": int(C),
+                    "orig_R": int(orig_R or R),
+                    "orig_C": int(orig_C or C),
+                    "rate_x2": int(rate_x2),
+                    "bpw": (rate_x2 / 2.0) if rate_x2 else 0.0,
+                    "flags": int(tflags),
+                    "has_su": bool((tflags & TFQ5_FLAG_HAS_SU) and su_off != TFQ5_NO_VEC),
+                    "has_sv": bool((tflags & TFQ5_FLAG_HAS_SV) and sv_off != TFQ5_NO_VEC),
+                    "sc_off": int(sc_off),
+                    "su_off": int(su_off),
+                    "sv_off": int(sv_off),
+                    "snr_db": float(snr_db),
+                    "word_off": int(word_off),
+                    "word_count": int(word_count),
+                    "weight_xxh64": int(weight_xxh64),
+                    "block_meta_off": int(block_meta_off),
+                }
+            )
+    return header, records
+
+
+class Tfq5Linear(nn.Module):
+    """
+    Drop-in replacement for `torch.nn.Linear` backed by packed TFQ5 (`TFP5` v5) buffers.
+
+    Supports ALL 8 unified trellis rates (`rate_x2` in `3..10` -> `1.5..5.0 bpw`),
+    optional `su` / `sv` Sinkhorn/sign equalization vectors, and runs natively on
+    CPU, Apple Silicon MPS, and NVIDIA CUDA with zero C++ build required (plus optional
+    `tfq3_cuda_ext.tfq5_linear` fast path on CUDA when compiled).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rate_x2: int,
+        words_u32: np.ndarray | torch.Tensor,
+        scales_f16: np.ndarray | torch.Tensor,
+        lut_f16: np.ndarray | torch.Tensor | None = None,
+        *,
+        su_f16: np.ndarray | torch.Tensor | None = None,
+        sv_f16: np.ndarray | torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        cache_decoded: bool = False,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.rate_x2 = int(rate_x2)
+        if self.rate_x2 not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid TFQ5 rate_x2={self.rate_x2}, expected one of {TFQ5_VALID_RATES_X2}")
+        self.pad_r = ((self.out_features + 127) // 128) * 128
+        self.pad_c = ((self.in_features + 127) // 128) * 128
+        self.cache_decoded = bool(cache_decoded)
+        self._cached_w: torch.Tensor | None = None
+
+        nbr, nbc = self.pad_r // 128, self.pad_c // 128
+        exp_words = nbr * nbc * 256 * self.rate_x2
+        exp_scales = nbr * nbc
+
+        if isinstance(words_u32, torch.Tensor):
+            w_t = words_u32.detach().contiguous().reshape(-1)
+            if w_t.dtype == torch.uint32:
+                w_t = w_t.view(torch.int32)
+            elif w_t.dtype != torch.int32:
+                w_t = w_t.to(torch.int32)
+            w_t = w_t.clone()
+        else:
+            wd_arr = np.ascontiguousarray(words_u32, dtype=np.uint32).reshape(-1)
+            w_t = torch.from_numpy(wd_arr.view(np.int32).copy())
+        if w_t.numel() != exp_words:
+            raise ValueError(
+                f"TFQ5 words_u32 size mismatch for [{self.pad_r}, {self.pad_c}] rate_x2={self.rate_x2}: "
+                f"{w_t.numel()} != {exp_words}"
+            )
+
+        if isinstance(scales_f16, torch.Tensor):
+            s_t = scales_f16.detach().to(torch.float16).contiguous().reshape(nbr, nbc).clone()
+        else:
+            sc_arr = np.ascontiguousarray(scales_f16, dtype=np.float16).reshape(nbr, nbc)
+            s_t = torch.from_numpy(sc_arr.copy())
+        if s_t.numel() != exp_scales:
+            raise ValueError(f"TFQ5 scales_f16 size mismatch: {s_t.numel()} != {exp_scales}")
+
+        if lut_f16 is None:
+            lut_np, _, _ = load_pwv5_tables(None)
+            lut_t = torch.from_numpy(lut_np.copy())
+        elif isinstance(lut_f16, torch.Tensor):
+            if lut_f16.dtype == torch.uint8 and lut_f16.numel() == 16384:
+                lut_u16, _ = tfq5_ref.parse_pwv5_bytes(lut_f16.detach().cpu().numpy().tobytes())
+                lut_t = torch.from_numpy(lut_u16.view(np.float16).copy())
+            else:
+                lut_t = lut_f16.detach().to(torch.float16).contiguous().reshape(2048).clone()
+        else:
+            lut_arr = np.asarray(lut_f16)
+            if lut_arr.dtype == np.uint16 and lut_arr.size == 2048:
+                lut_arr = lut_arr.view(np.float16)
+            lut_t = torch.from_numpy(np.ascontiguousarray(lut_arr, dtype=np.float16).reshape(2048).copy())
+
+        self.register_buffer("words_i32", w_t)
+        self.register_buffer("scales_f16", s_t)
+        self.register_buffer("lut_f16", lut_t)
+
+        if su_f16 is not None:
+            su_t = (
+                su_f16.detach().to(torch.float16).contiguous().reshape(-1).clone()
+                if isinstance(su_f16, torch.Tensor)
+                else torch.from_numpy(np.ascontiguousarray(su_f16, dtype=np.float16).reshape(-1).copy())
+            )
+            self.register_buffer("su_f16", su_t)
+        else:
+            self.register_buffer("su_f16", None)
+
+        if sv_f16 is not None:
+            sv_t = (
+                sv_f16.detach().to(torch.float16).contiguous().reshape(-1).clone()
+                if isinstance(sv_f16, torch.Tensor)
+                else torch.from_numpy(np.ascontiguousarray(sv_f16, dtype=np.float16).reshape(-1).copy())
+            )
+            self.register_buffer("sv_f16", sv_t)
+        else:
+            self.register_buffer("sv_f16", None)
+
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().clone())
+        else:
+            self.register_buffer("bias", None)
+
+    @property
+    def bpw(self) -> float:
+        return self.rate_x2 / 2.0
+
+    def dequantize(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        ops = _get_tfq5_ops()
+        return ops.tfq5_dequantize(
+            self.words_i32,
+            self.scales_f16,
+            self.lut_f16,
+            self.rate_x2,
+            self.pad_r,
+            self.pad_c,
+            orig_r=self.out_features,
+            orig_c=self.in_features,
+            su_f16=self.su_f16,
+            sv_f16=self.sv_f16,
+            dtype=dtype,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda:
+            ext = _get_cuda_ext()
+            if ext is not None and hasattr(ext, "tfq5_linear") and bool(getattr(ext, "TFQ5_CUDA_AVAILABLE", False)):
+                y = ext.tfq5_linear(
+                    x.to(torch.bfloat16),
+                    self.words_i32,
+                    self.scales_f16,
+                    self.lut_f16,
+                    self.rate_x2,
+                    self.pad_r,
+                    self.pad_c,
+                    self.out_features,
+                    self.su_f16,
+                    self.sv_f16,
+                )
+                if self.bias is not None:
+                    y = y + self.bias.to(device=y.device, dtype=y.dtype)
+                return y.to(dtype=x.dtype)
+
+        if self.cache_decoded and self._cached_w is not None and self._cached_w.device == x.device:
+            w = self._cached_w
+            b = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+            return F.linear(x, w.to(dtype=x.dtype), b)
+
+        if self.cache_decoded:
+            w = self.dequantize(dtype=x.dtype)
+            self._cached_w = w
+            b = self.bias.to(device=x.device, dtype=x.dtype) if self.bias is not None else None
+            return F.linear(x, w, b)
+
+        ops = _get_tfq5_ops()
+        return ops.tfq5_linear(
+            x,
+            self.words_i32,
+            self.scales_f16,
+            self.lut_f16,
+            self.rate_x2,
+            self.pad_r,
+            self.pad_c,
+            self.out_features,
+            su_f16=self.su_f16,
+            sv_f16=self.sv_f16,
+            bias=self.bias,
+        )
+
+    def extra_repr(self) -> str:
+        eq = []
+        if self.su_f16 is not None:
+            eq.append("su")
+        if self.sv_f16 is not None:
+            eq.append("sv")
+        eq_s = "+".join(eq) if eq else "none"
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"rate={self.bpw:.1f}b (rate_x2={self.rate_x2}), eq={eq_s}, format=TFQ5-TFP5"
+        )
+
+
+def load_tfq5_shard(
+    shard_path: str | os.PathLike[str],
+    *,
+    tables_path: str | os.PathLike[str] | None = None,
+    verify_checksum: bool = True,
+    cache_decoded: bool = False,
+) -> dict[str, Tfq5Linear]:
+    """
+    Read a `.tffp5` (`TFP5` v5) shard and return `dict[tensor_name, Tfq5Linear]`.
+    Auto-discovers sibling `pw_v5_tables.bin` if `tables_path` is None, and verifies
+    per-tensor `weight_xxh64` integrity checksums when `verify_checksum=True`.
+    """
+    sp = os.fspath(shard_path)
+    if tables_path is None:
+        cand = os.path.join(os.path.dirname(os.path.abspath(sp)), "pw_v5_tables.bin")
+        tables_path = cand if os.path.isfile(cand) else None
+    lut_f16, _, _ = load_pwv5_tables(tables_path)
+    header, records = read_tfp5_shard_index(sp)
+
+    modules: dict[str, Tfq5Linear] = {}
+    with open(sp, "rb") as f:
+        for rec in records:
+            R, C = rec["R"], rec["C"]
+            orig_r, orig_c = rec["orig_R"], rec["orig_C"]
+            n_sc = (R // 128) * (C // 128)
+
+            f.seek(header["off_scales"] + rec["sc_off"] * 2)
+            sc = np.frombuffer(f.read(n_sc * 2), dtype="<f2").reshape(R // 128, C // 128).copy()
+
+            su = None
+            if rec["has_su"]:
+                f.seek(header["off_su_sv"] + rec["su_off"] * 2)
+                su = np.frombuffer(f.read(C * 2), dtype="<f2").copy()
+
+            sv = None
+            if rec["has_sv"]:
+                f.seek(header["off_su_sv"] + rec["sv_off"] * 2)
+                sv = np.frombuffer(f.read(R * 2), dtype="<f2").copy()
+
+            f.seek(header["off_weights"] + rec["word_off"] * 4)
+            w_bytes = f.read(rec["word_count"] * 4)
+            if len(w_bytes) != rec["word_count"] * 4:
+                raise ValueError(f"Truncated weight payload for '{rec['name']}' in {sp}")
+            if verify_checksum and rec["weight_xxh64"] != 0:
+                got = tfq5_ref.xxh64(w_bytes)
+                if got != rec["weight_xxh64"]:
+                    raise ValueError(
+                        f"TFP5 weight XXH64 mismatch for '{rec['name']}' in {sp}: "
+                        f"got 0x{got:016x}, expected 0x{rec['weight_xxh64']:016x}"
+                    )
+            wd = np.frombuffer(w_bytes, dtype="<u4").copy()
+
+            modules[rec["name"]] = Tfq5Linear(
+                orig_c,
+                orig_r,
+                rec["rate_x2"],
+                wd,
+                sc,
+                lut_f16,
+                su_f16=su,
+                sv_f16=sv,
+                cache_decoded=cache_decoded,
+            )
+    return modules
+
+
+def load_tfq5_checkpoint(
+    ckpt_dir: str | os.PathLike[str],
+    *,
+    device: str | torch.device = "cpu",
+    verify_checksum: bool = True,
+    cache_decoded: bool = False,
+) -> dict[str, Any]:
+    """
+    Load a standalone TFQ5 checkpoint directory (`pw_v5_tables.bin`, `*.tffp5`, optional
+    `*.safetensors` residuals, and optional `tfq5_manifest.json` / `tfq_profiles.json`).
+
+    Returns a dictionary containing:
+      - `modules`: `dict[str, Tfq5Linear]` placed on `device`
+      - `residuals`: `dict[str, torch.Tensor]` placed on `device`
+      - `tables`: `{"lut_f16": np.ndarray, "lut_e4m3": np.ndarray}`
+      - `manifest`: parsed manifest dict (if present)
+      - `shards`: list of loaded `.tffp5` filenames
+    """
+    d = os.fspath(ckpt_dir)
+    if not os.path.isdir(d):
+        raise FileNotFoundError(f"TFQ5 checkpoint directory not found: {d}")
+
+    pw5_path = os.path.join(d, "pw_v5_tables.bin")
+    lut_f16, lut_e4m3, _ = load_pwv5_tables(pw5_path if os.path.isfile(pw5_path) else None)
+
+    manifest: dict[str, Any] = {}
+    for mf_name in ("tfq5_manifest.json", "tfq_profiles.json"):
+        mp = os.path.join(d, mf_name)
+        if os.path.isfile(mp):
+            with open(mp, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+            break
+
+    shard_paths = sorted(glob.glob(os.path.join(d, "*.tffp5")))
+    if not shard_paths:
+        raise FileNotFoundError(f"No .tffp5 shards found in {d}")
+
+    modules: dict[str, Tfq5Linear] = {}
+    for sp in shard_paths:
+        loaded = load_tfq5_shard(
+            sp,
+            tables_path=pw5_path if os.path.isfile(pw5_path) else None,
+            verify_checksum=verify_checksum,
+            cache_decoded=cache_decoded,
+        )
+        for k, mod in loaded.items():
+            modules[k] = mod.to(device=device)
+
+    residuals: dict[str, torch.Tensor] = {}
+    for sf in sorted(glob.glob(os.path.join(d, "*.safetensors"))):
+        for k, t in _read_safetensors_dict(sf).items():
+            residuals[k] = t.to(device=device)
+
+    return {
+        "modules": modules,
+        "residuals": residuals,
+        "tables": {"lut_f16": lut_f16, "lut_e4m3": lut_e4m3},
+        "manifest": manifest,
+        "shards": [os.path.basename(sp) for sp in shard_paths],
+    }
+
+
 def _set_submodule(root: nn.Module, dotted_name: str, new_mod: nn.Module) -> None:
     parts = dotted_name.split(".")
     parent = root
@@ -590,11 +1067,14 @@ def load_tfq_into_hf(
 
     mod_map = dict(model.named_modules())
 
-    # 2. Replace quantized nn.Linear layers with Tfq3Linear (TFPN) and/or Tfq4Linear (TFP4)
+    # 2. Replace quantized nn.Linear layers with Tfq3Linear (TFPN), Tfq4Linear (TFP4), and/or Tfq5Linear (TFP5)
     pw3 = os.path.join(tfq_dir, "pw_v3_tables.bin")
     pw4 = os.path.join(tfq_dir, "pw_v4_e8p_tables.bin")
+    pw5 = os.path.join(tfq_dir, "pw_v5_tables.bin")
     has_pw3 = os.path.isfile(pw3)
     has_pw4 = os.path.isfile(pw4)
+    has_pw5 = os.path.isfile(pw5)
+    tfp5_shards = sorted(glob.glob(os.path.join(tfq_dir, "*.tffp5")))
 
     if has_pw3:
         tbl_bytes = open(pw3, "rb").read()
@@ -635,6 +1115,24 @@ def load_tfq_into_hf(
 
     if has_pw4:
         _load_tfp4_shards_into_model(model, mod_map, res_state, missing, skipped, tfq_dir, pw4, cache_decoded)
+
+    if tfp5_shards:
+        tbl5_path = pw5 if has_pw5 else None
+        for sp in tfp5_shards:
+            loaded_mods = load_tfq5_shard(sp, tables_path=tbl5_path, verify_checksum=True, cache_decoded=cache_decoded)
+            for nm, tfq5_mod in loaded_mods.items():
+                if nm not in mod_map or not isinstance(mod_map[nm], nn.Linear):
+                    skipped.append(
+                        f"{os.path.basename(sp)}: {nm} "
+                        f"({type(mod_map[nm]).__name__ if nm in mod_map else 'no such module'}, only nn.Linear is supported)"
+                    )
+                    continue
+                missing.discard(f"{nm}.weight")
+                old_mod = mod_map[nm]
+                bias = res_state.get(f"{nm}.bias", old_mod.bias if old_mod.bias is not None else None)
+                if bias is not None:
+                    tfq5_mod.register_buffer("bias", bias.detach().clone())
+                _set_submodule(model, nm, tfq5_mod)
 
     if missing:
         msg = [f"{tfq_dir}: {len(missing)} model tensors were not found in the checkpoint and would stay at random init:"]

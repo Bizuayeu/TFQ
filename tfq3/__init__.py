@@ -1,13 +1,15 @@
 """
-TFQ3 / TFQ4 Python package — standalone codecs, PyTorch/MPS/CUDA linear layers,
-hybrid MoE loader, vLLM plugin, and checkpoint evaluator (`tfq3-eval`).
+TFQ3 / TFQ4 / TFQ5 Python package — standalone codecs, Weyl-Golden-Angle 16-bit
+Trellis (1.5..5.0 bpw), PyTorch/MPS/CUDA linear layers, hybrid MoE loader,
+single-repo multi-profile HTTP Range TP puller (`tfq3-pull`), vLLM plugin,
+and checkpoint evaluator (`tfq3-eval`).
 """
 from __future__ import annotations
 
 import os
 import sys
 
-__version__ = "3.1.0"
+__version__ = "4.0.0"
 
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_PKG_DIR)
@@ -28,6 +30,7 @@ def _import_submodule(pkg_rel: str, checkout_rel_dir: str, mod_name: str):
 
 tfq3_reference = _import_submodule("reference", "reference", "tfq3_reference")
 tfq4_lattice = _import_submodule("reference", "reference", "tfq4_lattice")
+tfq5_trellis = _import_submodule("reference", "reference", "tfq5_trellis")
 
 
 def default_pw_v3_tables_path() -> str:
@@ -40,12 +43,19 @@ def default_pw_v4_tables_path() -> str:
     return os.path.join(os.path.dirname(tfq4_lattice.__file__), "tables", "pw_v4_e8p_tables.bin")
 
 
+def default_pw_v5_tables_path() -> str:
+    """Return the path to the bundled canonical PWV5 trellis tables binary."""
+    return os.path.join(os.path.dirname(tfq5_trellis.__file__), "tables", "pw_v5_tables.bin")
+
+
 __all__ = [
     "__version__",
     "tfq3_reference",
     "tfq4_lattice",
+    "tfq5_trellis",
     "default_pw_v3_tables_path",
     "default_pw_v4_tables_path",
+    "default_pw_v5_tables_path",
 ]
 
 try:
@@ -54,6 +64,14 @@ try:
 except Exception:
     tfq3_eval = None  # type: ignore
 
+try:
+    tfq_profiles = _import_submodule("tools", "tools", "tfq_profiles")
+    pull_profile = tfq_profiles.pull_profile
+    build_profiles_manifest = tfq_profiles.build_profiles_manifest
+    __all__ += ["tfq_profiles", "pull_profile", "build_profiles_manifest", "pull_main"]
+except Exception:
+    tfq_profiles = None  # type: ignore
+
 
 def eval_main(argv=None) -> int:
     """Console script entry point for `tfq3-eval` (works for both wheel and editable installs)."""
@@ -61,19 +79,34 @@ def eval_main(argv=None) -> int:
         raise RuntimeError("tfq3_eval module failed to import")
     return tfq3_eval.main(argv)
 
+
+def pull_main(argv=None) -> int:
+    """Console script entry point for `tfq3-pull` (single-repo multi-profile HTTP Range TP puller)."""
+    if tfq_profiles is None:
+        raise RuntimeError("tfq_profiles module failed to import")
+    return tfq_profiles.main(["pull"] + (list(argv) if argv is not None else sys.argv[1:]))
+
+
 try:
     tfq_mps = _import_submodule("pytorch", os.path.join("integrations", "pytorch"), "tfq_mps")
     tfq_torch = _import_submodule("pytorch", os.path.join("integrations", "pytorch"), "tfq_torch")
-    from .pytorch.tfq_torch import Tfq3Linear, Tfq4Linear, load_tfq_into_hf  # type: ignore
-    from .pytorch.tfq_mps import mps_kernels_available, tfq3_linear_mps, tfq4_linear_mps  # type: ignore
+    from .pytorch.tfq_torch import Tfq3Linear, Tfq4Linear, Tfq5Linear, load_tfq_into_hf  # type: ignore
+    from .pytorch.tfq_mps import (  # type: ignore
+        mps_kernels_available,
+        tfq3_linear_mps,
+        tfq4_linear_mps,
+        tfq5_linear_mps,
+    )
 except ImportError:
     try:
         Tfq3Linear = tfq_torch.Tfq3Linear
         Tfq4Linear = tfq_torch.Tfq4Linear
+        Tfq5Linear = tfq_torch.Tfq5Linear
         load_tfq_into_hf = tfq_torch.load_tfq_into_hf
         mps_kernels_available = tfq_mps.mps_kernels_available
         tfq3_linear_mps = tfq_mps.tfq3_linear_mps
         tfq4_linear_mps = tfq_mps.tfq4_linear_mps
+        tfq5_linear_mps = tfq_mps.tfq5_linear_mps
     except Exception:
         pass
 except Exception:
@@ -85,17 +118,20 @@ if "tfq_torch" in globals():
         "tfq_mps",
         "Tfq3Linear",
         "Tfq4Linear",
+        "Tfq5Linear",
         "load_tfq_into_hf",
         "mps_kernels_available",
         "tfq3_linear_mps",
         "tfq4_linear_mps",
+        "tfq5_linear_mps",
     ]
 
 try:
     tfq_moe = _import_submodule("pytorch", os.path.join("integrations", "pytorch"), "tfq_moe")
     TfpwCheckpoint = tfq_moe.TfpwCheckpoint
     TfpwLayer = tfq_moe.TfpwLayer
-    __all__ += ["tfq_moe", "TfpwCheckpoint", "TfpwLayer"]
+    Tfq5MoE = tfq_moe.Tfq5MoE
+    __all__ += ["tfq_moe", "TfpwCheckpoint", "TfpwLayer", "Tfq5MoE"]
 except Exception:
     pass
 
@@ -105,6 +141,9 @@ try:
     Tfq3LinearMethod = tfq3_quant.Tfq3LinearMethod
     Tfq4CheckpointReader = tfq3_quant.Tfq4CheckpointReader
     Tfq4LinearMethod = tfq3_quant.Tfq4LinearMethod
+    Tfq5Config = tfq3_quant.Tfq5Config
+    Tfq5CheckpointReader = tfq3_quant.Tfq5CheckpointReader
+    Tfq5LinearMethod = tfq3_quant.Tfq5LinearMethod
     Tfq3MoeMethod = tfq3_quant.Tfq3MoeMethod
     load_tfq3_checkpoint_weights = tfq3_quant.load_tfq3_checkpoint_weights
     load_tfq3_moe_weights = tfq3_quant.load_tfq3_moe_weights
@@ -114,6 +153,9 @@ try:
         "Tfq3LinearMethod",
         "Tfq4CheckpointReader",
         "Tfq4LinearMethod",
+        "Tfq5Config",
+        "Tfq5CheckpointReader",
+        "Tfq5LinearMethod",
         "Tfq3MoeMethod",
         "load_tfq3_checkpoint_weights",
         "load_tfq3_moe_weights",

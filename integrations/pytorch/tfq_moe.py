@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1375,3 +1376,333 @@ class TfpwCheckpoint:
             self.close()
         except Exception:
             pass
+
+
+# ============================================================================
+# TFQ5 Mixed-Projection & Mixed-Expert Routed MoE (`Tfq5MoE`, 1.5..5.0 bpw)
+# ============================================================================
+
+_TFQ5_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w3|w2)$")
+
+
+@dataclass
+class Tfq5ExpertSpec:
+    """
+    Packed TFQ5 buffers for a single routed MoE expert with independent per-projection
+    rates `(gate_rate_x2, up_rate_x2, down_rate_x2)` across all 8 TFQ5 rates `3..10`
+    (`1.5..5.0 bpw`) and optional per-projection `su`/`sv` equalization vectors.
+    """
+
+    gate_rate_x2: int
+    up_rate_x2: int
+    down_rate_x2: int
+    gate_words: np.ndarray | torch.Tensor
+    gate_scales: np.ndarray | torch.Tensor
+    up_words: np.ndarray | torch.Tensor
+    up_scales: np.ndarray | torch.Tensor
+    down_words: np.ndarray | torch.Tensor
+    down_scales: np.ndarray | torch.Tensor
+    gate_su: np.ndarray | torch.Tensor | None = None
+    gate_sv: np.ndarray | torch.Tensor | None = None
+    up_su: np.ndarray | torch.Tensor | None = None
+    up_sv: np.ndarray | torch.Tensor | None = None
+    down_su: np.ndarray | torch.Tensor | None = None
+    down_sv: np.ndarray | torch.Tensor | None = None
+
+
+class Tfq5MoE(nn.Module):
+    """
+    PyTorch routed MoE module backed by packed TFQ5 (`TFP5` v5) projections.
+
+    Supports BOTH:
+      - Independent per-projection bit widths `(gate_rate_x2, up_rate_x2, down_rate_x2)`
+        within every expert (e.g., `gate=3.0b, up=2.5b, down=3.5b`)
+      - Independent per-expert bit widths across all 8 TFQ5 rates `1.5..5.0 bpw`
+        (`rate_x2 in {3, 4, 5, 6, 7, 8, 9, 10}`)
+      - Standard SwiGLU, GLM clamped SwiGLU (`swiglu_limit`), and Inkling-2 tanh softcapped
+        SwiGLU (`gate_softcap`, `up_softcap`) across CPU, Apple Silicon MPS, and CUDA.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        moe_inter: int,
+        experts: list[Tfq5ExpertSpec | tuple[_tfq_torch.Tfq5Linear, _tfq_torch.Tfq5Linear, _tfq_torch.Tfq5Linear] | dict[str, _tfq_torch.Tfq5Linear]],
+        *,
+        lut_f16: np.ndarray | torch.Tensor | None = None,
+        swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+        cache_decoded: bool = False,
+    ) -> None:
+        super().__init__()
+        if not experts:
+            raise ValueError("Tfq5MoE requires at least one expert")
+        self.hidden_size = int(hidden_size)
+        self.moe_inter = int(moe_inter)
+        self.num_experts = len(experts)
+        self.swiglu_limit = swiglu_limit
+        self.gate_softcap = gate_softcap
+        self.up_softcap = up_softcap
+
+        if lut_f16 is None and any(isinstance(e, Tfq5ExpertSpec) for e in experts):
+            lut_f16, _, _ = _tfq_torch.load_pwv5_tables(None)
+
+        mod_list: list[nn.ModuleDict] = []
+        for idx, item in enumerate(experts):
+            if isinstance(item, Tfq5ExpertSpec):
+                g_mod = _tfq_torch.Tfq5Linear(
+                    self.hidden_size,
+                    self.moe_inter,
+                    item.gate_rate_x2,
+                    item.gate_words,
+                    item.gate_scales,
+                    lut_f16,
+                    su_f16=item.gate_su,
+                    sv_f16=item.gate_sv,
+                    cache_decoded=cache_decoded,
+                )
+                u_mod = _tfq_torch.Tfq5Linear(
+                    self.hidden_size,
+                    self.moe_inter,
+                    item.up_rate_x2,
+                    item.up_words,
+                    item.up_scales,
+                    lut_f16,
+                    su_f16=item.up_su,
+                    sv_f16=item.up_sv,
+                    cache_decoded=cache_decoded,
+                )
+                d_mod = _tfq_torch.Tfq5Linear(
+                    self.moe_inter,
+                    self.hidden_size,
+                    item.down_rate_x2,
+                    item.down_words,
+                    item.down_scales,
+                    lut_f16,
+                    su_f16=item.down_su,
+                    sv_f16=item.down_sv,
+                    cache_decoded=cache_decoded,
+                )
+            elif isinstance(item, dict):
+                g_mod, u_mod, d_mod = item["gate"], item["up"], item["down"]
+            elif isinstance(item, tuple) and len(item) == 3:
+                g_mod, u_mod, d_mod = item
+            else:
+                raise TypeError(f"Unsupported TFQ5 expert entry at index {idx}: {type(item).__name__}")
+
+            if (
+                g_mod.in_features != self.hidden_size
+                or g_mod.out_features != self.moe_inter
+                or u_mod.in_features != self.hidden_size
+                or u_mod.out_features != self.moe_inter
+                or d_mod.in_features != self.moe_inter
+                or d_mod.out_features != self.hidden_size
+            ):
+                raise ValueError(
+                    f"Expert {idx} projection shapes do not match hidden_size={self.hidden_size}, "
+                    f"moe_inter={self.moe_inter}"
+                )
+            mod_list.append(nn.ModuleDict({"gate": g_mod, "up": u_mod, "down": d_mod}))
+
+        self.experts = nn.ModuleList(mod_list)
+
+    @classmethod
+    def from_tfp5_shard(
+        cls,
+        shard_path: str | os.PathLike[str],
+        *,
+        tables_path: str | os.PathLike[str] | None = None,
+        layer_prefix: str = "",
+        verify_checksum: bool = True,
+        swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+        cache_decoded: bool = False,
+    ) -> Tfq5MoE:
+        """
+        Load a `Tfq5MoE` layer from a `.tffp5` shard whose tensors follow
+        `[layer_prefix.]experts.{e}.{gate_proj|up_proj|down_proj}` naming.
+        """
+        mods = _tfq_torch.load_tfq5_shard(
+            shard_path,
+            tables_path=tables_path,
+            verify_checksum=verify_checksum,
+            cache_decoded=cache_decoded,
+        )
+        grouped: dict[int, dict[str, _tfq_torch.Tfq5Linear]] = {}
+        role_map = {
+            "gate_proj": "gate",
+            "w1": "gate",
+            "up_proj": "up",
+            "w3": "up",
+            "down_proj": "down",
+            "w2": "down",
+        }
+        for name, mod in mods.items():
+            if layer_prefix and not name.startswith(layer_prefix):
+                continue
+            m = _TFQ5_EXPERT_KEY_RE.search(name)
+            if not m:
+                continue
+            e_idx = int(m.group(1))
+            role = role_map[m.group(2)]
+            grouped.setdefault(e_idx, {})[role] = mod
+
+        if not grouped:
+            raise ValueError(f"No MoE expert tensors matching experts.{{e}}.{{gate,up,down}}_proj in {shard_path}")
+
+        exp_ids = sorted(grouped.keys())
+        if exp_ids != list(range(len(exp_ids))):
+            raise ValueError(f"Non-contiguous TFQ5 expert indices in {shard_path}: {exp_ids}")
+
+        expert_dicts: list[dict[str, _tfq_torch.Tfq5Linear]] = []
+        for e in exp_ids:
+            d = grouped[e]
+            if not {"gate", "up", "down"}.issubset(d.keys()):
+                raise ValueError(f"Expert {e} in {shard_path} missing projections: has {sorted(d.keys())}")
+            expert_dicts.append(d)
+
+        first = expert_dicts[0]
+        return cls(
+            hidden_size=first["gate"].in_features,
+            moe_inter=first["gate"].out_features,
+            experts=expert_dicts,
+            swiglu_limit=swiglu_limit,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
+            cache_decoded=cache_decoded,
+        )
+
+    def expert_rates(self) -> list[tuple[int, int, int]]:
+        """Return `[(gate_rate_x2, up_rate_x2, down_rate_x2), ...]` for every expert."""
+        return [
+            (int(exp["gate"].rate_x2), int(exp["up"].rate_x2), int(exp["down"].rate_x2))
+            for exp in self.experts
+        ]
+
+    def avg_bpw(self) -> float:
+        """Mean quantization rate in bits per weight across all experts and all 3 projections."""
+        rates = self.expert_rates()
+        tot = sum(g + u + d for g, u, d in rates)
+        return tot / (6.0 * float(len(rates)))
+
+    def decode_expert(
+        self,
+        expert_idx: int,
+        *,
+        dtype: torch.dtype = torch.float32,
+        device: str | torch.device | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode `(W_gate, W_up, W_down)` for `expert_idx`."""
+        exp = self.experts[expert_idx]
+        wg = exp["gate"].dequantize(dtype=dtype)
+        wu = exp["up"].dequantize(dtype=dtype)
+        wd = exp["down"].dequantize(dtype=dtype)
+        if device is not None:
+            wg = wg.to(device=device)
+            wu = wu.to(device=device)
+            wd = wd.to(device=device)
+        return wg, wu, wd
+
+    def forward_expert(
+        self,
+        x: torch.Tensor,
+        expert_idx: int,
+        *,
+        swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+    ) -> torch.Tensor:
+        """Run exact SwiGLU forward for a single TFQ5 routed expert `expert_idx`."""
+        if x.shape[-1] != self.hidden_size:
+            raise ValueError(f"Expected input last dim {self.hidden_size}, got {x.shape[-1]}")
+        exp = self.experts[expert_idx]
+        x32 = x.to(torch.float32)
+        g = exp["gate"](x32)
+        u = exp["up"](x32)
+        act = TfpwLayer._apply_glu(
+            g,
+            u,
+            swiglu_limit=self.swiglu_limit if swiglu_limit is None else swiglu_limit,
+            gate_softcap=self.gate_softcap if gate_softcap is None else gate_softcap,
+            up_softcap=self.up_softcap if up_softcap is None else up_softcap,
+        )
+        return exp["down"](act).to(dtype=x.dtype)
+
+    def forward_routed(
+        self,
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        expert_weights: torch.Tensor,
+        *,
+        swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+    ) -> torch.Tensor:
+        """Execute top-k routed MoE over `x [T, H]`, `expert_ids [T, K]`, `expert_weights [T, K]`."""
+        if x.ndim != 2 or expert_ids.ndim != 2 or expert_weights.ndim != 2:
+            raise ValueError("forward_routed expects 2D x [T, H], expert_ids [T, K], and expert_weights [T, K]")
+        T, H = x.shape
+        if H != self.hidden_size or expert_ids.shape != expert_weights.shape or expert_ids.shape[0] != T:
+            raise ValueError("Mismatched shapes in forward_routed")
+        if T == 0 or expert_ids.shape[1] == 0:
+            return torch.zeros((T, H), dtype=x.dtype, device=x.device)
+
+        active = sorted(int(e) for e in torch.unique(expert_ids).tolist() if 0 <= int(e) < self.num_experts)
+        out = torch.zeros((T, H), dtype=torch.float32, device=x.device)
+        for eid in active:
+            tok_idx, slot_idx = torch.where(expert_ids == eid)
+            y_e = self.forward_expert(
+                x[tok_idx],
+                eid,
+                swiglu_limit=swiglu_limit,
+                gate_softcap=gate_softcap,
+                up_softcap=up_softcap,
+            ).to(torch.float32)
+            w_e = expert_weights[tok_idx, slot_idx].to(torch.float32).unsqueeze(-1)
+            out.index_add_(0, tok_idx, y_e * w_e)
+        return out.to(dtype=x.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        *,
+        top_k: int | None = None,
+        renormalize: bool = True,
+        expert_ids: torch.Tensor | None = None,
+        expert_weights: torch.Tensor | None = None,
+        swiglu_limit: float | None = None,
+        gate_softcap: float | None = None,
+        up_softcap: float | None = None,
+    ) -> torch.Tensor:
+        orig_shape = list(x.shape)
+        x2d = x.reshape(-1, x.shape[-1])
+        if expert_ids is None or expert_weights is None:
+            if router_logits is None or top_k is None:
+                raise ValueError("Tfq5MoE.forward() requires either (expert_ids, expert_weights) or (router_logits, top_k)")
+            rl = router_logits.reshape(-1, router_logits.shape[-1]).to(torch.float32)
+            probs = torch.softmax(rl, dim=-1)
+            expert_weights, expert_ids = torch.topk(probs, k=int(top_k), dim=-1)
+            if renormalize:
+                expert_weights = expert_weights / torch.clamp(expert_weights.sum(dim=-1, keepdim=True), min=1e-12)
+        else:
+            expert_ids = expert_ids.reshape(x2d.shape[0], -1)
+            expert_weights = expert_weights.reshape(x2d.shape[0], -1)
+
+        y = self.forward_routed(
+            x2d,
+            expert_ids,
+            expert_weights,
+            swiglu_limit=swiglu_limit,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
+        )
+        return y.reshape(orig_shape)
+
+    def extra_repr(self) -> str:
+        return (
+            f"hidden_size={self.hidden_size}, moe_inter={self.moe_inter}, "
+            f"num_experts={self.num_experts}, avg_bpw={self.avg_bpw():.2f}, format=TFQ5-TFP5"
+        )

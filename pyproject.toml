@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tfq3"
-version = "3.1.0"
-description = "TensorFold Native Quantization (TFQ3 3/4/5-bit & TFQ4 2.00/2.25 bpw E8P, Metal & CUDA)"
+version = "4.0.0"
+description = "TensorFold Native Quantization (TFQ5 1.5..5.0 bpw Weyl-Golden-Angle Trellis, TFQ4 E8P, TFQ3 3/4/5-bit, Metal & CUDA)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ vllm = ["torch>=2.3", "vllm>=0.6"]
 
 [project.scripts]
 tfq3-eval = "tfq3:eval_main"
+tfq3-pull = "tfq3:pull_main"
 
 [project.urls]
 Homepage = "https://github.com/ashhart/TFQ"

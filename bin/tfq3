@@ -5,30 +5,36 @@ TFQ3_VERSION="3.0.0"
 
 usage() {
     cat <<'EOF'
-tfq3 — TensorFold Native Quantization (TFQ3 3/4/5-bit & TFQ4 2-bit E8P, Metal & CUDA)
+tfq3 — TensorFold Native Quantization (TFQ3 3/4/5-bit, TFQ4 2-bit E8P & TFQ5 1.5..5.0-bit Trellis, Metal & CUDA)
 
 Usage:
-  tfq3 <MODEL> [options]              Convert a model directory or HF repo id to TFQ3/TFQ4
+  tfq3 <MODEL> [options]              Convert a model directory or HF repo id to TFQ3/TFQ4/TFQ5
   tfq3 convert <MODEL> [options]      Same as above
-  tfq3 inspect [-v] <TFQ_DIR>         Validate and inspect a TFQ3 or TFQ4 checkpoint
+  tfq3 pull <REPO_OR_URL> [options]   Pull a TFQ5 profile (preset, rate, or <N>g budget) & optional TP rank over HTTP Range
+  tfq3 profile-build <REPO_DIR> [opt] Build tfq_profiles.json (tfq-profiles-v1) from multi-tier TFQ shards
+  tfq3 inspect [-v] <TFQ_DIR>         Validate and inspect a TFQ3, TFQ4, or TFQ5 checkpoint
   tfq3 doctor                         Show detected GPU backend, tools, and install paths
   tfq3 --version | --help
 
 Options:
-  -o, --out DIR              Output directory (default: <model>-TFQ3, or <model>-TFQ4 for --bits 2|2.25)
+  -o, --out DIR              Output directory (default: <model>-TFQ3, <model>-TFQ4, or <model>-TFQ5)
+  --format FMT               Format selector: tfq3 | tfq4 | tfq5 (default: auto from --bits/--quality/--eq)
   --family NAME              auto | generic | qwen27 | flashnext | glm | inkling2 | ernie (default: auto)
   --profile PROFILE          Bit profile: 4b | 3.5b | 3b | 5b (default: 4b; ERNIE: 3b | 4b | 5b)
-  --bits N                   Uniform bit width for generic converter: 2 (TFQ4-E8P) | 2.25 (TFQ4-E8P-1024) | 3 | 4 | 5
+  --bits N                   Uniform bit width: TFQ5 1.5|2|2.5|3|3.5|4|4.5|5; TFQ4 2|2.25; TFQ3 3|4|5
+  --quality MODE             TFQ5 trellis search quality: exact | fast (default: exact)
+  --eq MODE                  TFQ5 block equalization: none | signs | sinkhorn (default: sinkhorn)
+  --hessian-dir DIR          Optional calibration Hessian directory (for TFQ5/LDLQ quantization)
   --target-gib GB            Fit total checkpoint into GB via data-free sensitivity allocation
   --fit auto|GB              Auto-size to local GPU memory budget (or explicit GB)
   --residual MODE            Qwen3.8-27B residual precision: auto | bf16 | q8 (default: auto)
-  --head-bits N              lm_head bits: TFQ3 0 | 4 | 5 (default: 4); TFQ4 0 | 2 | 2.25 (default: 0 keeps lm_head in residual)
+  --head-bits N              lm_head bits: TFQ3 0|4|5 (default: 4); TFQ4 0|2|2.25; TFQ5 0|1.5..5 (default: 0)
   --ple-bits N               Qwen3.8-Flash-Next PLE bits: 3 | 4 (default: 3)
   --quantize-vision          Also quantize vision tower linears (generic converter)
   --quantize-drafter         Quantize standalone DFlash2 / DSpine drafter checkpoint
   --quantize-embed           Also quantize embed_tokens table (generic converter)
   --table-kind KIND          TFQ4 codebook: trained (kind=0) | e8p (kind=2, 2.0b) | e8p1024 (kind=3, 2.25b)
-  --max-shard-gib GB         Max TFQ4 shard size in GiB (default: 3.4)
+  --max-shard-gib GB         Max TFQ4/TFQ5 shard size in GiB (default: 3.4)
   --trace FILE               Optional trace-guided HeatAlloc routing counts (uses calibration counts)
   --glm-mode MODE            GLM MoE bit mode: heat43 | heat443 | uniform4 | uniform3 | heat432 | heat42 | heat43225 | uniform2 | uniform225
   --inkling2-mode MODE       Inkling-2 MoE bit mode: uniform3 | heat43 | heat443 | heat543 | uniform4 | heat432 | heat42 | heat43225 | uniform2 | uniform225
@@ -38,11 +44,19 @@ Options:
   --no-pull, --no-download   Fail instead of pulling an uncached Hugging Face repo id
   --dry-run                  Print the resolved conversion plan without running it
 
+Pull Options (`tfq3 pull`):
+  --profile NAME|GB          Named preset (ultra|high|balanced|home|compact|tiny), rate (3.0b), or GiB budget (24g)
+  --node R/N                 Optional 128-aligned Tensor Parallel shard for rank R of N (e.g. 0/2, 1/2)
+  -o, --out DIR              Output checkpoint directory
+  --workers N                Concurrent HTTP Range workers (default: 8)
+
 Examples:
   tfq3 Qwen/Qwen3.8-27B
+  tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --bits 2.5 --quality exact --eq sinkhorn
+  tfq3 pull org/model-tfq5 --profile 24g --node 0/2 --out ./rank0-tfq5
+  tfq3 profile-build ./model-tfq5-superrepo
   tfq3 meta-llama/Llama-3.1-8B-Instruct --target-gib 4.5
   tfq3 Qwen/Qwen2.5-1.5B --bits 2 --quantize-embed
-  tfq3 /path/to/Qwen3.8-27B --profile 3.5b
   tfq3 inspect -v ./Qwen3.8-27B-TFQ3
 EOF
 }
@@ -85,6 +99,20 @@ find_flashnext_packager() {
         echo "$parent/src/converters/flashnext/package.py"
     else
         die "could not locate flashnext packager script (re-run make install)"
+    fi
+}
+
+find_profiles_script() {
+    local lib_dir self_real parent
+    lib_dir="$(find_lib_dir)"
+    self_real="$(resolve_self "$0")"
+    parent="$(dirname "$(dirname "$self_real")")"
+    if [ -f "$lib_dir/tfq_profiles.py" ]; then
+        echo "$lib_dir/tfq_profiles.py"
+    elif [ -f "$parent/tools/tfq_profiles.py" ]; then
+        echo "$parent/tools/tfq_profiles.py"
+    else
+        die "could not locate tools/tfq_profiles.py"
     fi
 }
 
@@ -267,7 +295,7 @@ run_doctor() {
         fi
     fi
     echo "lib_dir:  ${lib_dir}"
-    local bins=("tfq3-generic-convert${suffix}" "tfq4-convert${suffix}" "tfq3-qwen27-convert${suffix}" "tfq3-qwen27-package" "tfq3-flashnext-convert${suffix}" "tfq3-glm-convert${suffix}" "tfq3-inkling2-convert${suffix}")
+    local bins=("tfq3-generic-convert${suffix}" "tfq4-convert${suffix}" "tfq5-convert${suffix}" "tfq3-qwen27-convert${suffix}" "tfq3-qwen27-package" "tfq3-flashnext-convert${suffix}" "tfq3-glm-convert${suffix}" "tfq3-inkling2-convert${suffix}")
     [ "$(uname -s)" = "Darwin" ] || bins+=("tfq3-ernie-convert-cuda")  # CUDA only, no Metal build
     bins+=("tfq3-inspect")
     for b in "${bins[@]}"; do
@@ -303,9 +331,13 @@ run_cmd() {
 run_convert() {
     local model_arg=""
     local out_dir=""
+    local format_opt=""
     local family="auto"
     local profile="4b"
     local bits_override=""
+    local quality_mode=""
+    local eq_mode=""
+    local hessian_dir=""
     local target_gib=""
     local fit_mode=""
     local residual="auto"
@@ -330,13 +362,17 @@ run_convert() {
         case "$1" in
             -h|--help) usage; exit 0 ;;
             -o|--out) [ $# -ge 2 ] || die "--out requires a directory"; out_dir="$2"; shift 2 ;;
+            --format) [ $# -ge 2 ] || die "--format requires tfq3|tfq4|tfq5"; format_opt="$2"; shift 2 ;;
             --family) [ $# -ge 2 ] || die "--family requires a value"; family="$2"; shift 2 ;;
             --profile) [ $# -ge 2 ] || die "--profile requires 4b|3.5b|3b|5b"; profile="$2"; shift 2 ;;
-            --bits) [ $# -ge 2 ] || die "--bits requires 2|2.25|3|4|5"; bits_override="$2"; shift 2 ;;
+            --bits) [ $# -ge 2 ] || die "--bits requires 1.5|2|2.25|2.5|3|3.5|4|4.5|5"; bits_override="$2"; shift 2 ;;
+            --quality) [ $# -ge 2 ] || die "--quality requires exact|fast"; quality_mode="$2"; shift 2 ;;
+            --eq) [ $# -ge 2 ] || die "--eq requires none|signs|sinkhorn"; eq_mode="$2"; shift 2 ;;
+            --hessian-dir) [ $# -ge 2 ] || die "--hessian-dir requires a directory"; hessian_dir="$2"; shift 2 ;;
             --target-gib) [ $# -ge 2 ] || die "--target-gib requires GB"; target_gib="$2"; shift 2 ;;
             --fit) [ $# -ge 2 ] || die "--fit requires auto or GB"; fit_mode="$2"; shift 2 ;;
             --residual) [ $# -ge 2 ] || die "--residual requires auto|bf16|q8"; residual="$2"; shift 2 ;;
-            --head-bits) [ $# -ge 2 ] || die "--head-bits requires 0|2|2.25|4|5"; head_bits="$2"; head_bits_set=1; shift 2 ;;
+            --head-bits) [ $# -ge 2 ] || die "--head-bits requires 0|1.5..5"; head_bits="$2"; head_bits_set=1; shift 2 ;;
             --ple-bits) [ $# -ge 2 ] || die "--ple-bits requires 3|4"; ple_bits="$2"; shift 2 ;;
             --quantize-vision) quantize_vision=1; shift ;;
             --quantize-drafter) quantize_drafter=1; shift ;;
@@ -364,11 +400,42 @@ run_convert() {
     done
 
     [ -n "$model_arg" ] || { usage >&2; exit 2; }
-    case "$bits_override" in ""|2|2.25|225|3|4|5) ;; *) die "invalid --bits '${bits_override}' (expected 2, 2.25, 3, 4, or 5)" ;; esac
+    case "$format_opt" in ""|tfq3|tfq4|tfq5) ;; *) die "invalid --format '${format_opt}' (expected tfq3, tfq4, or tfq5)" ;; esac
+    case "$quality_mode" in ""|exact|fast) ;; *) die "invalid --quality '${quality_mode}' (expected exact or fast)" ;; esac
+    case "$eq_mode" in ""|none|signs|sinkhorn) ;; *) die "invalid --eq '${eq_mode}' (expected none, signs, or sinkhorn)" ;; esac
+    case "$bits_override" in ""|1.5|2|2.0|2.25|225|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) ;; *) die "invalid --bits '${bits_override}' (expected 1.5, 2, 2.25, 2.5, 3, 3.5, 4, 4.5, or 5)" ;; esac
 
+    local is_tfq5=0
     local is_tfq4=0
-    case "$bits_override" in 2|2.25|225) is_tfq4=1 ;; esac
-    case "$table_kind" in e8p1024|e8p-1024|true-e8p-1024|3) is_tfq4=1 ;; esac
+    if [ "$format_opt" = "tfq5" ]; then
+        is_tfq5=1
+    elif [ "$format_opt" = "tfq4" ]; then
+        is_tfq4=1
+    elif [ "$format_opt" = "tfq3" ]; then
+        is_tfq5=0
+        is_tfq4=0
+    else
+        case "$bits_override" in
+            1.5|2.5|3.5|4.5) is_tfq5=1 ;;
+            2|2.0|2.25|225) is_tfq4=1 ;;
+        esac
+        case "$table_kind" in e8p1024|e8p-1024|true-e8p-1024|3) is_tfq4=1 ;; esac
+        if [ "$is_tfq4" -eq 0 ] && { [ -n "$quality_mode" ] || [ -n "$eq_mode" ]; }; then
+            is_tfq5=1
+        fi
+    fi
+
+    if [ "$is_tfq5" -eq 1 ]; then
+        case "$bits_override" in
+            ""|1.5|2|2.0|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) ;;
+            *) die "invalid --bits '${bits_override}' for TFQ5 (expected 1.5, 2, 2.5, 3, 3.5, 4, 4.5, or 5)" ;;
+        esac
+    elif [ "$is_tfq4" -eq 0 ]; then
+        case "$bits_override" in
+            ""|3|3.0|4|4.0|5|5.0) ;;
+            *) die "invalid --bits '${bits_override}' for TFQ3 (expected 3, 4, or 5; use --format tfq5 for half-bit rates)" ;;
+        esac
+    fi
 
     local expanded_model="${model_arg/#\~/$HOME}"
     local src_dir=""
@@ -397,6 +464,7 @@ run_convert() {
 
     local fmt_tag="TFQ3"
     [ "$is_tfq4" -eq 1 ] && fmt_tag="TFQ4"
+    [ "$is_tfq5" -eq 1 ] && fmt_tag="TFQ5"
     if [ -z "$out_dir" ]; then
         out_dir="$(default_out_dir "$model_arg" "$from_repo" "$fmt_tag")"
     else
@@ -409,7 +477,7 @@ run_convert() {
     fi
 
     if [ "$family" = "auto" ]; then
-        if [ -n "$target_gib" ] || [ -n "$fit_mode" ] || [ -n "$bits_override" ] || [ "$is_tfq4" -eq 1 ] || [ "$quantize_vision" -eq 1 ] || [ "$quantize_drafter" -eq 1 ] || [ "$quantize_embed" -eq 1 ]; then
+        if [ -n "$target_gib" ] || [ -n "$fit_mode" ] || [ -n "$bits_override" ] || [ "$is_tfq4" -eq 1 ] || [ "$is_tfq5" -eq 1 ] || [ "$quantize_vision" -eq 1 ] || [ "$quantize_drafter" -eq 1 ] || [ "$quantize_embed" -eq 1 ]; then
             family="generic"
         elif [ "$detected_family" != "unknown" ]; then
             family="$detected_family"
@@ -421,9 +489,13 @@ run_convert() {
     local lib_dir suffix inspect_bin
     lib_dir="$(find_lib_dir)"
     suffix="$(backend_suffix)"
-    inspect_bin="$(require_tool "$lib_dir" "tfq3-inspect")"
+    if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$lib_dir/tfq3-inspect" ]; then
+        inspect_bin="$lib_dir/tfq3-inspect"
+    else
+        inspect_bin="$(require_tool "$lib_dir" "tfq3-inspect")"
+    fi
 
-    echo "=== TFQ3 Convert ==="
+    echo "=== ${fmt_tag} Convert ==="
     echo "  source:   ${src_dir}"
     echo "  output:   ${out_dir}"
     echo "  family:   ${family} (model_type=${model_type})"
@@ -431,7 +503,38 @@ run_convert() {
 
     case "$family" in
         generic)
-            if [ "$is_tfq4" -eq 1 ]; then
+            if [ "$is_tfq5" -eq 1 ]; then
+                local tfq5_bits="${bits_override:-3}"
+                local tfq5_quality="${quality_mode:-exact}"
+                local tfq5_eq="${eq_mode:-sinkhorn}"
+                local tfq5_head_bits="0"
+                if [ "$head_bits_set" -eq 1 ]; then
+                    case "$head_bits" in
+                        0|1.5|2|2.0|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) tfq5_head_bits="$head_bits" ;;
+                        *) die "invalid --head-bits '${head_bits}' for TFQ5 (expected 0 or 1.5..5)" ;;
+                    esac
+                fi
+                local conv_bin
+                if [ "$DRY_RUN" -eq 1 ] && [ ! -x "$lib_dir/tfq5-convert${suffix}" ]; then
+                    conv_bin="$lib_dir/tfq5-convert${suffix}"
+                else
+                    conv_bin="$(require_tool "$lib_dir" "tfq5-convert${suffix}")"
+                fi
+                local g_flags=(--model "$src_dir" --out "$out_dir" --bits "$tfq5_bits" --quality "$tfq5_quality" --eq "$tfq5_eq" --head-bits "$tfq5_head_bits")
+                [ -n "$hessian_dir" ] && g_flags+=(--hessian-dir "${hessian_dir/#\~/$HOME}")
+                [ -n "$target_gib" ] && g_flags+=(--target-gib "$target_gib")
+                [ -n "$max_shard_gib" ] && g_flags+=(--max-shard-gib "$max_shard_gib")
+                [ "$quantize_vision" -eq 1 ] && g_flags+=(--quantize-vision)
+                [ "$quantize_drafter" -eq 1 ] && g_flags+=(--quantize-drafter)
+                [ "$quantize_embed" -eq 1 ] && g_flags+=(--quantize-embed)
+                echo "  format:   TFQ5 (${tfq5_bits} bpw, quality=${tfq5_quality}, eq=${tfq5_eq})"
+                [ -n "$hessian_dir" ] && echo "  hessian:  ${hessian_dir}"
+                echo ""
+                echo "=== [1/2] Quantizing & packaging model (TFQ5 Trellis ${tfq5_bits} bpw) ==="
+                run_cmd "$conv_bin" "${g_flags[@]}"
+                echo "=== [2/2] Validating TFQ5 checkpoint ==="
+                run_cmd "$inspect_bin" "$out_dir"
+            elif [ "$is_tfq4" -eq 1 ]; then
                 local tfq4_head_bits="0"
                 if [ "$head_bits_set" -eq 1 ]; then
                     case "$head_bits" in
@@ -643,6 +746,16 @@ case "$1" in
         lib_dir="$(find_lib_dir)"
         inspect_bin="$(require_tool "$lib_dir" "tfq3-inspect")"
         exec "$inspect_bin" "$@"
+        ;;
+    pull)
+        shift
+        profiles_py="$(find_profiles_script)"
+        exec python3 "$profiles_py" pull "$@"
+        ;;
+    profile-build)
+        shift
+        profiles_py="$(find_profiles_script)"
+        exec python3 "$profiles_py" build "$@"
         ;;
     convert)
         shift

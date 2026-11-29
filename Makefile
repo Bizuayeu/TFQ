@@ -20,7 +20,7 @@ PREFIX    ?= $(HOME)/.local
 BINDIR    := $(PREFIX)/bin
 LIBDIR    := $(PREFIX)/lib/tfq3
 
-.PHONY: all metal cuda hip generic qwen27 flashnext glm inkling2 tfq4 tools test test-metal test-tfq4-metal test-cuda test-tfq4-cuda test-hip install uninstall clean
+.PHONY: all metal cuda hip generic qwen27 flashnext glm inkling2 tfq4 tfq5 tfq5-convert tfq5-convert-cuda tfq5-metal-bench tfq5-cuda-bench tools test test-metal test-tfq4-metal test-tfq5-metal test-cuda test-tfq4-cuda test-tfq5-cuda test-hip install uninstall clean
 
 ifeq ($(UNAME_S),Darwin)
 all: tools metal
@@ -33,13 +33,23 @@ $(BUILD):
 
 tools: $(BUILD)/tfq3-inspect $(BUILD)/tfq3-qwen27-package $(BUILD)/tfq3-train-tables
 
-metal: generic qwen27 flashnext glm inkling2 tfq4 $(BUILD)/tfq3-metal-test $(BUILD)/tfq3-metal-test.metallib $(BUILD)/tfq4-metal-test $(BUILD)/tfq4-metal-test.metallib
+metal: generic qwen27 flashnext glm inkling2 tfq4 tfq5-convert tfq5-metal-bench $(BUILD)/tfq3-metal-test $(BUILD)/tfq3-metal-test.metallib $(BUILD)/tfq4-metal-test $(BUILD)/tfq4-metal-test.metallib
 
-cuda: tools $(BUILD)/tfq3-generic-convert-cuda $(BUILD)/tfq3-qwen27-convert-cuda $(BUILD)/tfq3-flashnext-convert-cuda $(BUILD)/tfq3-glm-convert-cuda $(BUILD)/tfq3-inkling2-convert-cuda $(BUILD)/tfq3-ernie-convert-cuda $(BUILD)/tfq4-convert-cuda $(BUILD)/tfq3-cuda-test $(BUILD)/tfq4-cuda-test
+cuda: tools $(BUILD)/tfq3-generic-convert-cuda $(BUILD)/tfq3-qwen27-convert-cuda $(BUILD)/tfq3-flashnext-convert-cuda $(BUILD)/tfq3-glm-convert-cuda $(BUILD)/tfq3-inkling2-convert-cuda $(BUILD)/tfq3-ernie-convert-cuda $(BUILD)/tfq4-convert-cuda $(BUILD)/tfq5-convert-cuda $(BUILD)/tfq3-cuda-test $(BUILD)/tfq4-cuda-test $(BUILD)/tfq5-cuda-bench
 
 generic: $(BUILD)/tfq3-generic-convert $(BUILD)/tfq3-generic-convert.metallib
 
 tfq4: $(BUILD)/tfq4-convert $(BUILD)/tfq4-convert.metallib
+
+tfq5: tfq5-convert tfq5-metal-bench
+
+tfq5-convert: $(BUILD)/tfq5-convert $(BUILD)/tfq5-convert.metallib
+
+tfq5-convert-cuda: $(BUILD)/tfq5-convert-cuda
+
+tfq5-metal-bench: $(BUILD)/tfq5-metal-bench $(BUILD)/tfq5-metal-bench.metallib
+
+tfq5-cuda-bench: $(BUILD)/tfq5-cuda-bench
 
 qwen27: $(BUILD)/tfq3-qwen27-convert $(BUILD)/tfq3-qwen27-convert.metallib $(BUILD)/tfq3-qwen27-package
 
@@ -49,7 +59,7 @@ glm: $(BUILD)/tfq3-glm-convert $(BUILD)/tfq3-glm-convert.metallib
 
 inkling2: $(BUILD)/tfq3-inkling2-convert $(BUILD)/tfq3-inkling2-convert.metallib
 
-$(BUILD)/tfq3-inspect: src/tools/tfq3_inspect.cpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq3-inspect: src/tools/tfq3_inspect.cpp src/converters/tfq_xxh64.hpp src/converters/tfq5/tfq5_format.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/tfq3-qwen27-package: src/converters/qwen27/package.cpp | $(BUILD)
@@ -125,6 +135,22 @@ $(BUILD)/tfq4-metal-test.metallib: src/kernels/metal/tfq4_metal.metal | $(BUILD)
 	$(METALLIB) $(BUILD)/tfq4_metal.air -o $@
 	@rm -f $(BUILD)/tfq4_metal.air
 
+$(BUILD)/tfq5-convert: src/converters/tfq5/convert.mm src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+	$(OBJCXX) -ffp-contract=off $< -o $@
+
+$(BUILD)/tfq5-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
+	$(METAL) $(METAL_ENC_FLAGS) -c $< -o $(BUILD)/tfq5_convert.air
+	$(METALLIB) $(BUILD)/tfq5_convert.air -o $@
+	@rm -f $(BUILD)/tfq5_convert.air
+
+$(BUILD)/tfq5-metal-bench: src/tools/tfq5_metal_bench.mm src/converters/tfq5/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+	$(OBJCXX) $< -o $@
+
+$(BUILD)/tfq5-metal-bench.metallib: src/kernels/metal/tfq5_metal.metal | $(BUILD)
+	$(METAL) -fno-fast-math -c $< -o $(BUILD)/tfq5_metal.air
+	$(METALLIB) $(BUILD)/tfq5_metal.air -o $@
+	@rm -f $(BUILD)/tfq5_metal.air
+
 # --- NVIDIA CUDA Targets (sm_80+: Ampere, Ada, Hopper, Blackwell / GB10) ---
 # Encoders compile with --fmad=false (no --use_fast_math) for cross-platform bit identity with Metal.
 $(BUILD)/tfq3-generic-convert-cuda: src/converters/generic/convert.cu src/converters/generic/planner.hpp src/converters/cuda_encode_common.cuh $(METAL_ENC_HDRS) | $(BUILD)
@@ -132,6 +158,9 @@ $(BUILD)/tfq3-generic-convert-cuda: src/converters/generic/convert.cu src/conver
 
 $(BUILD)/tfq4-convert-cuda: src/converters/tfq4/convert.cu src/converters/tfq4/tfq4_format.hpp src/converters/tfq4/tfq4_encode_common.cuh src/converters/generic/planner.hpp $(METAL_ENC_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) $< -o $@
+
+$(BUILD)/tfq5-convert-cuda: src/converters/tfq5/convert.cu src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $< -o $@
 
 $(BUILD)/tfq3-qwen27-convert-cuda: src/converters/qwen27/convert.cu src/converters/cuda_encode_common.cuh $(METAL_ENC_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) $< -o $@
@@ -152,6 +181,9 @@ $(BUILD)/tfq3-cuda-test: src/tools/tfq3_cuda_bench.cu src/kernels/cuda/tfq3_cuda
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD)/tfq4-cuda-test: src/tools/tfq4_cuda_bench.cu src/kernels/cuda/tfq4_cuda.cuh src/converters/tfq4/tfq4_format.hpp | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+$(BUILD)/tfq5-cuda-bench: src/tools/tfq5_cuda_bench.cu src/kernels/cuda/tfq5_cuda.cuh src/converters/tfq5/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD)/tfq4-e8-bench: src/tools/tfq4_e8_bench.cu | $(BUILD)
@@ -185,11 +217,17 @@ test-metal: $(BUILD)/tfq3-metal-test $(BUILD)/tfq3-metal-test.metallib
 test-tfq4-metal: $(BUILD)/tfq4-metal-test $(BUILD)/tfq4-metal-test.metallib
 	@$(BUILD)/tfq4-metal-test --bench
 
+test-tfq5-metal: $(BUILD)/tfq5-metal-bench $(BUILD)/tfq5-metal-bench.metallib
+	@$(BUILD)/tfq5-metal-bench --bench
+
 test-cuda: cuda
 	@$(BUILD)/tfq3-cuda-test --bench
 
 test-tfq4-cuda: $(BUILD)/tfq4-cuda-test
 	@$(BUILD)/tfq4-cuda-test --bench
+
+test-tfq5-cuda: $(BUILD)/tfq5-cuda-bench
+	@$(BUILD)/tfq5-cuda-bench --bench
 
 install: all
 	@mkdir -p "$(BINDIR)" "$(LIBDIR)"
@@ -197,10 +235,10 @@ install: all
 	@install -m 0755 $(BUILD)/tfq3-inspect $(BUILD)/tfq3-qwen27-package "$(LIBDIR)/"
 	@install -m 0644 src/converters/flashnext/package.py "$(LIBDIR)/flashnext_package.py"
 ifeq ($(UNAME_S),Darwin)
-	@install -m 0755 $(BUILD)/tfq3-generic-convert $(BUILD)/tfq3-qwen27-convert $(BUILD)/tfq3-flashnext-convert $(BUILD)/tfq3-glm-convert $(BUILD)/tfq3-inkling2-convert $(BUILD)/tfq4-convert "$(LIBDIR)/"
-	@install -m 0644 $(BUILD)/tfq3-generic-convert.metallib $(BUILD)/tfq3-qwen27-convert.metallib $(BUILD)/tfq3-flashnext-convert.metallib $(BUILD)/tfq3-glm-convert.metallib $(BUILD)/tfq3-inkling2-convert.metallib $(BUILD)/tfq4-convert.metallib "$(LIBDIR)/"
+	@install -m 0755 $(BUILD)/tfq3-generic-convert $(BUILD)/tfq3-qwen27-convert $(BUILD)/tfq3-flashnext-convert $(BUILD)/tfq3-glm-convert $(BUILD)/tfq3-inkling2-convert $(BUILD)/tfq4-convert $(BUILD)/tfq5-convert "$(LIBDIR)/"
+	@install -m 0644 $(BUILD)/tfq3-generic-convert.metallib $(BUILD)/tfq3-qwen27-convert.metallib $(BUILD)/tfq3-flashnext-convert.metallib $(BUILD)/tfq3-glm-convert.metallib $(BUILD)/tfq3-inkling2-convert.metallib $(BUILD)/tfq4-convert.metallib $(BUILD)/tfq5-convert.metallib "$(LIBDIR)/"
 else
-	@install -m 0755 $(BUILD)/tfq3-generic-convert-cuda $(BUILD)/tfq3-qwen27-convert-cuda $(BUILD)/tfq3-flashnext-convert-cuda $(BUILD)/tfq3-glm-convert-cuda $(BUILD)/tfq3-inkling2-convert-cuda $(BUILD)/tfq3-ernie-convert-cuda $(BUILD)/tfq4-convert-cuda $(BUILD)/tfq3-cuda-test "$(LIBDIR)/"
+	@install -m 0755 $(BUILD)/tfq3-generic-convert-cuda $(BUILD)/tfq3-qwen27-convert-cuda $(BUILD)/tfq3-flashnext-convert-cuda $(BUILD)/tfq3-glm-convert-cuda $(BUILD)/tfq3-inkling2-convert-cuda $(BUILD)/tfq3-ernie-convert-cuda $(BUILD)/tfq4-convert-cuda $(BUILD)/tfq5-convert-cuda $(BUILD)/tfq3-cuda-test "$(LIBDIR)/"
 endif
 	@echo "Installed tfq3 -> $(BINDIR)/tfq3 (runtime binaries in $(LIBDIR))"
 

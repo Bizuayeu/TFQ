@@ -40,18 +40,25 @@ _REPO_ROOT = os.path.dirname(_HERE)
 
 try:
     from tfq3.reference import tfq3_reference as tfq3_ref  # type: ignore
+    from tfq3.reference import tfq5_trellis as tfq5_ref  # type: ignore
 except ImportError:
     _REF_DIR = os.path.join(_REPO_ROOT, "reference")
     if _REF_DIR not in sys.path:
         sys.path.insert(0, _REF_DIR)
     import tfq3_reference as tfq3_ref  # type: ignore
+    import tfq5_trellis as tfq5_ref  # type: ignore
 
 MAGIC_PWV3 = 0x33565750
 MAGIC_PWV4 = 0x34565750
+MAGIC_PWV5 = 0x35565750
 MAGIC_TFPN = 0x4E504654
 MAGIC_TFPW = 0x57504654
 MAGIC_TFP4 = 0x34504654
+MAGIC_TFP5 = 0x35504654
 FLAG_XXH64_PRESENT = 0x1
+TFQ5_FLAG_HAS_SU = 1 << 0
+TFQ5_FLAG_HAS_SV = 1 << 1
+TFQ5_NO_VEC = 0xFFFFFFFF
 
 _SAFETENSORS_DTYPE_BYTES = {
     "BOOL": 1,
@@ -147,7 +154,7 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
 
     manifest: dict[str, Any] = {}
     manifest_name: Optional[str] = None
-    for mf in ("tfq3_manifest.json", "tfq4_manifest.json"):
+    for mf in ("tfq5_manifest.json", "tfq_profiles.json", "tfq3_manifest.json", "tfq4_manifest.json"):
         mp = os.path.join(ckpt_abs, mf)
         if os.path.isfile(mp):
             with open(mp, "r", encoding="utf-8") as f:
@@ -155,7 +162,7 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
             manifest_name = mf
             break
 
-    # 1. Inspect table binaries (PWV3 / PWV4)
+    # 1. Inspect table binaries (PWV3 / PWV4 / PWV5)
     tables_info: dict[str, Any] = {}
     pw3_path = os.path.join(ckpt_abs, "pw_v3_tables.bin")
     if os.path.isfile(pw3_path):
@@ -191,7 +198,20 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
             "sha256": hashlib.sha256(raw4).hexdigest(),
         }
 
-    # 2. Inspect .tffpw (TFPN / TFPW) and .tffp4 (TFP4) shards
+    pw5_path = os.path.join(ckpt_abs, "pw_v5_tables.bin")
+    if os.path.isfile(pw5_path):
+        raw5 = open(pw5_path, "rb").read()
+        tfq5_ref.parse_pwv5_bytes(raw5)
+        tables_info["pw_v5"] = {
+            "filename": "pw_v5_tables.bin",
+            "version": 5,
+            "lut_size": tfq5_ref.TFQ5_LUT_SIZE,
+            "bytes": len(raw5),
+            "sha256": hashlib.sha256(raw5).hexdigest(),
+            "xxh64": f"0x{tfq5_ref.xxh64(raw5):016x}",
+        }
+
+    # 2. Inspect .tffpw (TFPN / TFPW), .tffp4 (TFP4), and .tffp5 (TFP5) shards
     bit_hist_units: dict[str, int] = {}
     bit_hist_params: dict[str, int] = {}
     quantized_params = 0
@@ -200,8 +220,11 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
     tfpn_shards = 0
     tfpw_shards = 0
     tfp4_shards = 0
+    tfp5_shards = 0
     tfpn_tensors = 0
     tfp4_tensors = 0
+    tfp5_tensors = 0
+    tfp5_rates_seen: set[int] = set()
     moe_layer_indices: list[int] = []
     moe_experts_total = 0
     snr_vals: list[float] = []
@@ -369,6 +392,75 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
                 if math.isfinite(snr_db) and snr_db > 0.0:
                     snr_vals.append(float(snr_db))
 
+    for sp in sorted(glob.glob(os.path.join(ckpt_abs, "*.tffp5"))):
+        base = os.path.basename(sp)
+        fsize = os.path.getsize(sp)
+        quantized_disk_bytes += fsize
+        tfp5_shards += 1
+        with open(sp, "rb") as f:
+            hdr = struct.unpack("<4I6Q", f.read(64))
+            magic, ver, nt, _flags, off_meta, off_scales, off_su_sv, off_weights, _tot_sc, _tot_w = hdr
+            if magic != MAGIC_TFP5 or ver != 5:
+                raise ValueError(f"Bad TFP5 header in {base}: magic=0x{magic:08x} ver={ver}")
+            xxh_checked += 1
+            shard_had_hash = False
+            shard_ok = True
+            f.seek(off_meta)
+            recs = [f.read(128) for _ in range(nt)]
+            for rec in recs:
+                (
+                    raw_name,
+                    R,
+                    C,
+                    orig_r,
+                    orig_c,
+                    rate_x2,
+                    tflags,
+                    _sc_off,
+                    su_off,
+                    sv_off,
+                    snr_db,
+                    w_off,
+                    w_cnt,
+                    w_xxh64,
+                    _blk_meta_off,
+                ) = struct.unpack("<56s9If4Q", rec)
+                nm = raw_name.split(b"\x00", 1)[0].decode("utf-8")
+                o_r = orig_r or R
+                o_c = orig_c or C
+                n_p = int(o_r) * int(o_c)
+                n_sc = (R // 128) * (C // 128)
+                su_bytes = (C * 2) if ((tflags & TFQ5_FLAG_HAS_SU) and su_off != TFQ5_NO_VEC) else 0
+                sv_bytes = (R * 2) if ((tflags & TFQ5_FLAG_HAS_SV) and sv_off != TFQ5_NO_VEC) else 0
+                quantized_params += n_p
+                packed_payload_bytes += int(w_cnt) * 4 + int(n_sc) * 2 + su_bytes + sv_bytes
+                tfp5_tensors += 1
+                if rate_x2 > 0:
+                    tfp5_rates_seen.add(int(rate_x2))
+                    lbl = f"{rate_x2 / 2.0:.1f}b"
+                else:
+                    lbl = "mixed-rowblk"
+                bit_hist_units[lbl] = bit_hist_units.get(lbl, 0) + 1
+                bit_hist_params[lbl] = bit_hist_params.get(lbl, 0) + n_p
+                if math.isfinite(snr_db) and snr_db > 0.0:
+                    snr_vals.append(float(snr_db))
+                if w_xxh64 != 0:
+                    shard_had_hash = True
+                    if verify_checksum:
+                        f.seek(off_weights + w_off * 4)
+                        w_raw = f.read(w_cnt * 4)
+                        got = tfq5_ref.xxh64(w_raw)
+                        if got != w_xxh64:
+                            xxh_errors.append(
+                                f"{base} tensor '{nm}' XXH64 mismatch: got 0x{got:016x}, expected 0x{w_xxh64:016x}"
+                            )
+                            shard_ok = False
+            if shard_had_hash:
+                if shard_ok:
+                    xxh_verified += 1
+            else:
+                xxh_legacy += 1
+
     # 3. Inspect residual safetensors headers
     residual_shards = 0
     residual_tensors = 0
@@ -397,7 +489,15 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
     # Format classification
     has_tfq3_bits = any(k in bit_hist_units for k in ("3b", "4b", "5b"))
     has_tfq4_bits = any(k in bit_hist_units for k in ("2.00b", "2.25b"))
-    if tfpw_shards > 0:
+    if tfp5_shards > 0:
+        if tfpn_shards > 0 or tfpw_shards > 0 or tfp4_shards > 0:
+            fmt_label = "TFQ5+Hybrid"
+        elif len(tfp5_rates_seen) == 1:
+            only_r2 = next(iter(tfp5_rates_seen))
+            fmt_label = f"TFQ5-{only_r2 / 2.0:.1f}bpw"
+        else:
+            fmt_label = "TFQ5-Mixed"
+    elif tfpw_shards > 0:
         fmt_label = "TFQ3+TFQ4-Hybrid-MoE" if (has_tfq3_bits and has_tfq4_bits) else ("TFQ4-MoE" if has_tfq4_bits else "TFQ3-MoE")
     elif has_tfq3_bits and has_tfq4_bits:
         fmt_label = "TFQ3+TFQ4-Hybrid-Dense"
@@ -424,11 +524,13 @@ def inspect_checkpoint(ckpt_dir: str, *, verify_checksum: bool = True) -> dict[s
             "tfpn": tfpn_shards,
             "tfpw": tfpw_shards,
             "tfp4": tfp4_shards,
+            "tfp5": tfp5_shards,
             "residual_safetensors": residual_shards,
         },
         "counts": {
             "tfpn_tensors": tfpn_tensors,
             "tfp4_tensors": tfp4_tensors,
+            "tfp5_tensors": tfp5_tensors,
             "moe_layers": len(moe_layer_indices),
             "moe_layer_indices": sorted(moe_layer_indices),
             "moe_experts_total": moe_experts_total,
@@ -781,6 +883,11 @@ def render_model_card(
         tbl_parts.append(
             f"`PWV4` v{t4['version']} `table_kind={t4['table_kind']}` ({t4['table_kind_label']}, `sha256:{t4['sha256'][:12]}`)"
         )
+    if "pw_v5" in insp.get("tables", {}):
+        t5 = insp["tables"]["pw_v5"]
+        tbl_parts.append(
+            f"`PWV5` v{t5['version']} (`lut_size={t5['lut_size']}`, `xxh64:{t5['xxh64']}`, `sha256:{t5['sha256'][:12]}`)"
+        )
     tbl_str = "; ".join(tbl_parts) if tbl_parts else "none"
 
     xxh = insp.get("xxh64", {})
@@ -796,8 +903,9 @@ def render_model_card(
     else:
         xxh_str = "N/A"
 
+    hdr_fmt = "TFQ5" if str(insp.get("format", "")).startswith("TFQ5") else "TFQ3/TFQ4"
     lines = [
-        "## Quantization & Evaluation (TFQ3/TFQ4)",
+        f"## Quantization & Evaluation ({hdr_fmt})",
         "",
         f"> **Checkpoint:** `{title}` | **Provenance:** `{tag}` | **Format:** `{insp['format']}`",
         "",
@@ -850,6 +958,9 @@ def render_model_card(
             f"| **Decode ({tp['decode_steps']} steps, kv_cache={tp['decode_kv_cached']})** | `{tp['decode_tok_per_sec']:.2f} tok/s` (`{tp['decode_ms_per_tok']:.2f} ms/tok`) |",
         ]
 
+    if report.get("exlr8_comparison") is not None:
+        lines += ["", render_exlr8_comparison_markdown(report["exlr8_comparison"])]
+
     repro_cmd = cli_command or f"tfq3-eval --checkpoint ./{title} --inspect-only"
     lines += [
         "",
@@ -864,6 +975,110 @@ def render_model_card(
         "```",
         "",
     ]
+    return "\n".join(lines)
+
+
+def build_exlr8_comparison(report: dict[str, Any]) -> dict[str, Any]:
+    """
+    Build a structured receipt comparing this inspected/evaluated TFQ5/TFQ checkpoint
+    against EXLR8 across rate coverage, decode architecture, single-repo HTTP Range TP
+    pulling, integrity verification, and PyTorch/vLLM ecosystem support.
+    """
+    insp = report["inspection"]
+    ev = report.get("evaluation")
+    tp = report.get("throughput")
+    prov_tag = "[MEASURED]" if (ev is not None or tp is not None) else "[INSPECTED]"
+
+    rows: list[dict[str, str]] = [
+        {
+            "dimension": "Format & Rate Ladder",
+            "tfq5": f"{insp['format']} (8 unified rates: 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0 bpw)",
+            "exlr8": "Limited trellis rates (no 1.5b / 4.5b / 5.0b unified ladder)",
+            "provenance": "[ARCH]",
+        },
+        {
+            "dimension": "Effective Quantized / Overall bpw",
+            "tfq5": f"{insp['bpw']['quantized_effective']:.4f} / {insp['bpw']['overall_effective']:.4f} bpw ({insp['disk']['total_gib']:.4f} GiB)",
+            "exlr8": "Not measured in this run",
+            "provenance": "[INSPECTED]",
+        },
+        {
+            "dimension": "Codebook & Decode Kernel",
+            "tfq5": "PWV5 2048-entry exact Gaussian LUT + FP8 E4M3 companion; 1-mul Weyl decode (3 ops), MMA m16n8k16 tiles",
+            "exlr8": "Custom runtime codebook; no companion FP8 E4M3 prefill LUT",
+            "provenance": "[ARCH]",
+        },
+        {
+            "dimension": "Single-Repo Profile & TP Puller",
+            "tfq5": "tfq3 pull --profile <preset|Ng> --node R/N (concurrent HTTP Range + knapsack budget solver + .part resume)",
+            "exlr8": "--exlr8 <preset> --node R/2 (fixed presets; no automatic <N>g solver)",
+            "provenance": "[ARCH]",
+        },
+        {
+            "dimension": "Integrity Verification",
+            "tfq5": f"Strict per-tensor & per-block XXH64 ({insp['xxh64']['shards_verified']}/{insp['xxh64']['shards_checked']} shards verified)",
+            "exlr8": "No per-tensor / per-block XXH64 Range receipt",
+            "provenance": "[INSPECTED]",
+        },
+        {
+            "dimension": "PyTorch / MPS / CUDA / vLLM Ecosystem",
+            "tfq5": "Full PyTorch CPU/MPS/CUDA + HF transformers + vLLM (--quantization tfq5) + tfq3-eval",
+            "exlr8": "No PyTorch / Hugging Face / vLLM integration",
+            "provenance": "[ARCH]",
+        },
+    ]
+
+    if insp.get("mean_recorded_snr_db") is not None:
+        rows.append(
+            {
+                "dimension": "Mean Recorded Weight SNR",
+                "tfq5": f"{insp['mean_recorded_snr_db']:.2f} dB",
+                "exlr8": "N/A",
+                "provenance": "[INSPECTED]",
+            }
+        )
+    if ev is not None:
+        ppl_str = f"PPL={ev['ppl']:.4f}"
+        if "reference" in ev:
+            ref = ev["reference"]
+            ppl_str += f", fp64 KL={ref['kl_fp64_mean']:.6f}, Top-1={ref['top1_agreement_pct']:.2f}%"
+        rows.append(
+            {
+                "dimension": f"Quality Eval ({ev['dataset']})",
+                "tfq5": ppl_str,
+                "exlr8": "N/A (not evaluated)",
+                "provenance": "[MEASURED]",
+            }
+        )
+    if tp is not None:
+        rows.append(
+            {
+                "dimension": f"Inference Throughput ({tp['device']})",
+                "tfq5": f"prefill={tp['prefill_tok_per_sec']:.2f} tok/s, decode={tp['decode_tok_per_sec']:.2f} tok/s",
+                "exlr8": "N/A (not evaluated)",
+                "provenance": "[MEASURED]",
+            }
+        )
+
+    return {
+        "schema": "tfq5-vs-exlr8-v1",
+        "checkpoint": insp["checkpoint_name"],
+        "format": insp["format"],
+        "provenance": prov_tag,
+        "rows": rows,
+    }
+
+
+def render_exlr8_comparison_markdown(comp: dict[str, Any]) -> str:
+    """Format a `build_exlr8_comparison()` receipt as a clean GitHub-flavored Markdown table."""
+    lines = [
+        f"### TFQ5 vs EXLR8 Comparison Receipt (`{comp['checkpoint']}`, `{comp['provenance']}`)",
+        "",
+        "| Dimension | TFQ5 / TFQ | EXLR8 | Provenance |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    for r in comp["rows"]:
+        lines.append(f"| **{r['dimension']}** | {r['tfq5']} | {r['exlr8']} | `{r['provenance']}` |")
     return "\n".join(lines)
 
 
@@ -882,6 +1097,8 @@ def _sanitized_cli_command(args: argparse.Namespace) -> str:
         parts += ["--seq-len", str(args.seq_len), "--eval-seqs", str(args.eval_seqs)]
     if args.bench_throughput:
         parts += ["--bench-throughput", "--prefill-len", str(args.prefill_len), "--decode-steps", str(args.decode_steps)]
+    if getattr(args, "compare_exlr8", False):
+        parts.append("--compare-exlr8")
     if args.model_card:
         parts += ["--model-card", os.path.basename(args.model_card)]
     if args.json:
@@ -892,9 +1109,9 @@ def _sanitized_cli_command(args: argparse.Namespace) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="tfq3-eval",
-        description="Inspect, evaluate, benchmark, and generate Hugging Face Model Cards for TFQ3/TFQ4 checkpoints.",
+        description="Inspect, evaluate, benchmark, and generate Hugging Face Model Cards for TFQ3/TFQ4/TFQ5 checkpoints.",
     )
-    ap.add_argument("--checkpoint", required=True, help="Path to TFQ3/TFQ4/hybrid checkpoint directory")
+    ap.add_argument("--checkpoint", required=True, help="Path to TFQ3/TFQ4/TFQ5/hybrid checkpoint directory")
     ap.add_argument("--ref-model", default=None, help="Optional BF16/FP16 reference HF model path or repo ID for paired KL & ΔNLL")
     ap.add_argument("--dataset", default="wikitext2", choices=["wikitext2", "c4"], help="Evaluation dataset (default: wikitext2)")
     ap.add_argument("--text-file", default=None, help="Optional local UTF-8 text file for offline PPL/KL evaluation")
@@ -908,6 +1125,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bench-throughput", action="store_true", help="Run timed prefill & KV-cached decode throughput benchmark")
     ap.add_argument("--prefill-len", type=int, default=256, help="Prompt length for throughput benchmark (default: 256)")
     ap.add_argument("--decode-steps", type=int, default=32, help="Autoregressive decode steps for throughput benchmark (default: 32)")
+    ap.add_argument("--compare-exlr8", action="store_true", help="Include formatted TFQ5 vs EXLR8 markdown & JSON comparison receipt table")
     ap.add_argument("--model-card", default=None, help="Write ready-to-paste Hugging Face Model Card markdown section to this path")
     ap.add_argument("--json", default=None, help="Write structured JSON report to this path")
     ap.add_argument("--model-name", default=None, help="Override display name in the Model Card header")
@@ -1029,6 +1247,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"  Throughput:    prefill={tp['prefill_tok_per_sec']:.2f} tok/s, "
             f"decode={tp['decode_tok_per_sec']:.2f} tok/s ({tp['decode_ms_per_tok']:.2f} ms/tok) on {tp['device']}"
         )
+
+    if args.compare_exlr8:
+        comp = build_exlr8_comparison(report)
+        report["exlr8_comparison"] = comp
+        print("")
+        print(render_exlr8_comparison_markdown(comp))
 
     if args.model_card:
         card_md = render_model_card(

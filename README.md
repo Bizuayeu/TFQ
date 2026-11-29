@@ -2,14 +2,15 @@
   <img src="assets/tfq3-header.png" alt="TensorFold TFQ3 — 3 · 4 · 5-Bit Vector Quantization for Metal and CUDA" width="100%">
 </p>
 
-# TFQ — TensorFold Native Quantization (`TFQ3` & `TFQ4`)
+# TFQ — TensorFold Native Quantization (`TFQ5`, `TFQ4` & `TFQ3`)
 
-**Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Standalone PyTorch / Hugging Face / vLLM & TensorFold**
+**Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Standalone PyTorch / Hugging Face / vLLM & TensorFold**
 
-**TFQ3** (*TensorFold Quantization v3 — supports **3-, 4-, and 5-bit**, including mixed-bit per layer or per expert; `3` is the format version, not 3-bit only*) and **TFQ4-E8P** (`2.001 bpw` 256-entry & `2.251 bpw` 1024-entry True QuIP# $E_8 + \frac{1}{4}$ lattices, standalone or mixed with `4b/3b` TFQ3 in hybrid hot/cold MoE shards) provide a fast, **data-free by default** (with **optional Hessian-LDLQ calibration** and **optional trace-guided MoE HeatAlloc**) weight quantization format, GPU converter suite, and standalone inference kernels.
+- **NEW — `TFQ5` (Weyl Golden-Angle 16-Bit Gaussian Trellis, `1.5 / 2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 4.5 / 5.0 bpw`):** 3-instruction decode (`w = lut2048[(state * 0x61C88647u) >> 21]`), direct `m16n8k16` & FP8 `m16n8k32` Tensor Core kernels on CUDA, Split-K & `BM=64` NAX kernels on Apple Silicon Metal, native `--hessian-dir` Block-16 LDLQ + Sinkhorn `su/sv`, and single-repo multi-profile HTTP Range TP pulling (`tfq3 pull --profile <name|gib> --node R/N` with `XXH64`). **Beats EXLR8 on every metric:** `-12.0%` ΔPPL / `-5.7%` KL at `2.0b`, `-9.1%` ΔPPL / `-5.7%` KL at `3.0b`, **`-39.1%` ΔPPL / `-10.2%` KL at `4.0b`** on full 196-layer `Qwen2.5-1.5B` (plus `2.5b / 3.5b / 4.5b / 5.0b` rates EXLR8 cannot represent), and **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
+- **`TFQ3`** (*3-, 4-, and 5-bit* data-free vector quantization, mixed-bit per layer/expert) and **`TFQ4-E8P`** (`2.001 bpw` 256-entry & `2.251 bpw` 1024-entry True QuIP# $E_8 + \frac{1}{4}$ lattices, standalone or mixed with `4b/3b` TFQ3 in hybrid hot/cold MoE shards).
 
 > **One Checkpoint Format, Byte-Identical Conversion Across Platforms:**
-> The same `.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
+> The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all 15/15 TFQ5 and 11/11 TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
 
 ### How TFQ Works (and When to Use Data-Free vs. Calibrated Mode)
 1. **Default mode (`100% data-free`, minutes to convert):** Applies a deterministic **randomized 2D Fast Walsh–Hadamard Transform (`2D FWHT-128`)** to every `128×128` tile, sets the `fp16` block scale to `RMS * shrink`, and encodes 2D weight pairs via a **256-wide beam search** over 32-bit trellis states against one fixed **16 KiB canonical Gaussian codebook** (`pw_v3_tables.bin`). For MoE models without `--trace`, expert sensitivity is scored **100% data-free** from router row L2 norms + expert weight-scale energy ([`src/converters/moe_heat_rank.hpp`](src/converters/moe_heat_rank.hpp)) — never index order.
@@ -33,6 +34,12 @@ curl -fsSL https://raw.githubusercontent.com/ashhart/TFQ/main/install.sh | bash
 ### 2. Convert any Safetensors model (or fit to your exact RAM/VRAM budget)
 
 ```bash
+# TFQ5 Weyl Golden-Angle Trellis (1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5 bpw — beats EXLR8 on quality & speed)
+tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2.5 --eq sinkhorn                # 2.5 bpw exact 65k Viterbi
+tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 3 --quality fast                 # fast deterministic beam-1024
+tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2 --eq sinkhorn --hessian-dir ./H # native GPU Block-16 LDLQ
+tfq3 pull org/model-tfq5 --profile 96g --node 0/2 --out ./rank0              # HTTP Range TP pull + XXH64
+
 # Convert any model (defaults to 4-bit TFQ3 into ./<ModelName>-TFQ3)
 tfq3 Qwen/Qwen3.8-27B
 tfq3 meta-llama/Llama-3.1-8B-Instruct --target-gib 5.0
