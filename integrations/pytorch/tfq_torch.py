@@ -594,17 +594,45 @@ def read_tfp5_shard_index(shard_path: str | os.PathLike[str]) -> tuple[dict[str,
                 raise ValueError(f"Empty TFP5 tensor name at index {idx} in {p}")
             if R == 0 or C == 0 or (R % 128) != 0 or (C % 128) != 0:
                 raise ValueError(f"Invalid TFP5 padded shape ({R}, {C}) for '{name}' in {p}")
-            if rate_x2 != 0 and rate_x2 not in TFQ5_VALID_RATES_X2:
-                raise ValueError(f"Invalid TFP5 rate_x2={rate_x2} for '{name}' in {p}")
-            n_sc = (R // 128) * (C // 128)
+            nbr, nbc = R // 128, C // 128
+            n_sc = nbr * nbc
             if sc_off + n_sc > total_scale_halfs or word_off + word_count > total_weight_words:
                 raise ValueError(f"Out-of-bounds TFP5 offsets for '{name}' in {p}")
-            if rate_x2 != 0:
-                exp_words = (R // 128) * (C // 128) * 256 * rate_x2
+            per_rowblk = bool(tflags & TFQ5_FLAG_PER_ROWBLK_RATE)
+            rowblk_rates_list = None
+            rowblk_offs_list = None
+            if per_rowblk:
+                if rate_x2 != 0:
+                    raise ValueError(f"Mixed-rowblk TFP5 tensor '{name}' in {p} must have rate_x2=0, got {rate_x2}")
+                bm_bytes = tfq5_ref.rowblk_meta_bytes(nbr)
+                if (
+                    block_meta_off == 0
+                    or (block_meta_off % 8) != 0
+                    or block_meta_off < off_su_sv
+                    or block_meta_off + bm_bytes > off_weights
+                ):
+                    raise ValueError(
+                        f"Invalid TFP5 block_meta_off={block_meta_off} (bytes={bm_bytes}) for '{name}' in {p}"
+                    )
+                cur_pos = f.tell()
+                f.seek(block_meta_off)
+                bm_raw = f.read(bm_bytes)
+                f.seek(cur_pos)
+                rb_rates, rb_offs = tfq5_ref.parse_rowblk_meta(bm_raw, nbr, nbc, expected_word_count=word_count)
+                rowblk_rates_list = [int(x) for x in rb_rates.tolist()]
+                rowblk_offs_list = [int(x) for x in rb_offs.tolist()]
+                eff_bpw = float(sum(rowblk_rates_list)) / (2.0 * float(nbr))
+            else:
+                if rate_x2 not in TFQ5_VALID_RATES_X2:
+                    raise ValueError(f"Invalid TFP5 rate_x2={rate_x2} for '{name}' in {p}")
+                if block_meta_off != 0:
+                    raise ValueError(f"Uniform TFP5 tensor '{name}' in {p} has non-zero block_meta_off={block_meta_off}")
+                exp_words = nbr * nbc * 256 * rate_x2
                 if word_count != exp_words:
                     raise ValueError(
                         f"TFP5 word_count mismatch for '{name}' in {p}: {word_count} != {exp_words}"
                     )
+                eff_bpw = rate_x2 / 2.0
             records.append(
                 {
                     "name": name,
@@ -613,7 +641,10 @@ def read_tfp5_shard_index(shard_path: str | os.PathLike[str]) -> tuple[dict[str,
                     "orig_R": int(orig_R or R),
                     "orig_C": int(orig_C or C),
                     "rate_x2": int(rate_x2),
-                    "bpw": (rate_x2 / 2.0) if rate_x2 else 0.0,
+                    "bpw": eff_bpw,
+                    "per_rowblk_rate": per_rowblk,
+                    "rowblk_rates": rowblk_rates_list,
+                    "rowblk_word_offs": rowblk_offs_list,
                     "flags": int(tflags),
                     "has_su": bool((tflags & TFQ5_FLAG_HAS_SU) and su_off != TFQ5_NO_VEC),
                     "has_sv": bool((tflags & TFQ5_FLAG_HAS_SV) and sv_off != TFQ5_NO_VEC),
@@ -644,29 +675,73 @@ class Tfq5Linear(nn.Module):
         self,
         in_features: int,
         out_features: int,
-        rate_x2: int,
+        rate_x2: int | list[int] | tuple[int, ...] | np.ndarray | torch.Tensor,
         words_u32: np.ndarray | torch.Tensor,
         scales_f16: np.ndarray | torch.Tensor,
         lut_f16: np.ndarray | torch.Tensor | None = None,
         *,
         su_f16: np.ndarray | torch.Tensor | None = None,
         sv_f16: np.ndarray | torch.Tensor | None = None,
+        rowblk_rates: list[int] | tuple[int, ...] | np.ndarray | torch.Tensor | None = None,
+        rowblk_word_offs: list[int] | tuple[int, ...] | np.ndarray | torch.Tensor | None = None,
         bias: torch.Tensor | None = None,
         cache_decoded: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
-        self.rate_x2 = int(rate_x2)
-        if self.rate_x2 not in TFQ5_VALID_RATES_X2:
-            raise ValueError(f"Invalid TFQ5 rate_x2={self.rate_x2}, expected one of {TFQ5_VALID_RATES_X2}")
         self.pad_r = ((self.out_features + 127) // 128) * 128
         self.pad_c = ((self.in_features + 127) // 128) * 128
         self.cache_decoded = bool(cache_decoded)
         self._cached_w: torch.Tensor | None = None
 
         nbr, nbc = self.pad_r // 128, self.pad_c // 128
-        exp_words = nbr * nbc * 256 * self.rate_x2
+        rb_src = rowblk_rates if rowblk_rates is not None else (
+            rate_x2 if isinstance(rate_x2, (list, tuple, np.ndarray, torch.Tensor)) else None
+        )
+        if rb_src is not None:
+            rates_list = [
+                int(r)
+                for r in (
+                    rb_src.detach().cpu().reshape(-1).tolist()
+                    if isinstance(rb_src, torch.Tensor)
+                    else np.asarray(rb_src).reshape(-1).tolist()
+                )
+            ]
+            if len(rates_list) != nbr:
+                raise ValueError(f"TFQ5 rowblk_rates length {len(rates_list)} != pad_r/128 ({nbr})")
+            for r in rates_list:
+                if r not in TFQ5_VALID_RATES_X2:
+                    raise ValueError(f"Invalid TFQ5 rowblk rate_x2={r}, expected one of {TFQ5_VALID_RATES_X2}")
+            offs_list = [0]
+            for r in rates_list:
+                offs_list.append(offs_list[-1] + nbc * 256 * r)
+            if rowblk_word_offs is not None:
+                given = [
+                    int(x)
+                    for x in (
+                        rowblk_word_offs.detach().cpu().reshape(-1).tolist()
+                        if isinstance(rowblk_word_offs, torch.Tensor)
+                        else np.asarray(rowblk_word_offs).reshape(-1).tolist()
+                    )
+                ]
+                if given != offs_list:
+                    raise ValueError(f"TFQ5 rowblk_word_offs mismatch: {given} != {offs_list}")
+            self.is_mixed_rowblk = True
+            self.rate_x2 = 0
+            self.rowblk_rates: list[int] | None = rates_list
+            exp_words = offs_list[-1]
+            self.register_buffer("rowblk_rates_u8", torch.tensor(rates_list, dtype=torch.uint8))
+            self.register_buffer("rowblk_word_offs_i64", torch.tensor(offs_list, dtype=torch.int64))
+        else:
+            self.is_mixed_rowblk = False
+            self.rate_x2 = int(rate_x2)
+            self.rowblk_rates = None
+            if self.rate_x2 not in TFQ5_VALID_RATES_X2:
+                raise ValueError(f"Invalid TFQ5 rate_x2={self.rate_x2}, expected one of {TFQ5_VALID_RATES_X2}")
+            exp_words = nbr * nbc * 256 * self.rate_x2
+            self.register_buffer("rowblk_rates_u8", None)
+            self.register_buffer("rowblk_word_offs_i64", None)
         exp_scales = nbr * nbc
 
         if isinstance(words_u32, torch.Tensor):
@@ -739,15 +814,18 @@ class Tfq5Linear(nn.Module):
 
     @property
     def bpw(self) -> float:
+        if self.is_mixed_rowblk and self.rowblk_rates:
+            return float(sum(self.rowblk_rates)) / (2.0 * float(len(self.rowblk_rates)))
         return self.rate_x2 / 2.0
 
     def dequantize(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         ops = _get_tfq5_ops()
+        rate_arg = self.rowblk_rates if self.is_mixed_rowblk else self.rate_x2
         return ops.tfq5_dequantize(
             self.words_i32,
             self.scales_f16,
             self.lut_f16,
-            self.rate_x2,
+            rate_arg,
             self.pad_r,
             self.pad_c,
             orig_r=self.out_features,
@@ -760,22 +838,40 @@ class Tfq5Linear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.is_cuda:
             ext = _get_cuda_ext()
-            if ext is not None and hasattr(ext, "tfq5_linear") and bool(getattr(ext, "TFQ5_CUDA_AVAILABLE", False)):
-                y = ext.tfq5_linear(
-                    x.to(torch.bfloat16),
-                    self.words_i32,
-                    self.scales_f16,
-                    self.lut_f16,
-                    self.rate_x2,
-                    self.pad_r,
-                    self.pad_c,
-                    self.out_features,
-                    self.su_f16,
-                    self.sv_f16,
-                )
-                if self.bias is not None:
-                    y = y + self.bias.to(device=y.device, dtype=y.dtype)
-                return y.to(dtype=x.dtype)
+            if ext is not None and bool(getattr(ext, "TFQ5_CUDA_AVAILABLE", False)):
+                if self.is_mixed_rowblk and hasattr(ext, "tfq5_linear_mixed"):
+                    y = ext.tfq5_linear_mixed(
+                        x.to(torch.bfloat16),
+                        self.words_i32,
+                        self.scales_f16,
+                        self.lut_f16,
+                        self.rowblk_rates_u8,
+                        self.rowblk_word_offs_i64,
+                        self.pad_r,
+                        self.pad_c,
+                        self.out_features,
+                        self.su_f16,
+                        self.sv_f16,
+                    )
+                    if self.bias is not None:
+                        y = y + self.bias.to(device=y.device, dtype=y.dtype)
+                    return y.to(dtype=x.dtype)
+                if not self.is_mixed_rowblk and hasattr(ext, "tfq5_linear"):
+                    y = ext.tfq5_linear(
+                        x.to(torch.bfloat16),
+                        self.words_i32,
+                        self.scales_f16,
+                        self.lut_f16,
+                        self.rate_x2,
+                        self.pad_r,
+                        self.pad_c,
+                        self.out_features,
+                        self.su_f16,
+                        self.sv_f16,
+                    )
+                    if self.bias is not None:
+                        y = y + self.bias.to(device=y.device, dtype=y.dtype)
+                    return y.to(dtype=x.dtype)
 
         if self.cache_decoded and self._cached_w is not None and self._cached_w.device == x.device:
             w = self._cached_w
@@ -789,12 +885,13 @@ class Tfq5Linear(nn.Module):
             return F.linear(x, w, b)
 
         ops = _get_tfq5_ops()
+        rate_arg = self.rowblk_rates if self.is_mixed_rowblk else self.rate_x2
         return ops.tfq5_linear(
             x,
             self.words_i32,
             self.scales_f16,
             self.lut_f16,
-            self.rate_x2,
+            rate_arg,
             self.pad_r,
             self.pad_c,
             self.out_features,
@@ -810,9 +907,15 @@ class Tfq5Linear(nn.Module):
         if self.sv_f16 is not None:
             eq.append("sv")
         eq_s = "+".join(eq) if eq else "none"
+        if self.is_mixed_rowblk and self.rowblk_rates:
+            lo = min(self.rowblk_rates) / 2.0
+            hi = max(self.rowblk_rates) / 2.0
+            rate_s = f"{self.bpw:.2f}b (mixed-rowblk {lo:.1f}..{hi:.1f}b)"
+        else:
+            rate_s = f"{self.bpw:.1f}b (rate_x2={self.rate_x2})"
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
-            f"rate={self.bpw:.1f}b (rate_x2={self.rate_x2}), eq={eq_s}, format=TFQ5-TFP5"
+            f"rate={rate_s}, eq={eq_s}, format=TFQ5-TFP5"
         )
 
 
@@ -871,12 +974,13 @@ def load_tfq5_shard(
             modules[rec["name"]] = Tfq5Linear(
                 orig_c,
                 orig_r,
-                rec["rate_x2"],
+                rec["rowblk_rates"] if rec["per_rowblk_rate"] else rec["rate_x2"],
                 wd,
                 sc,
                 lut_f16,
                 su_f16=su,
                 sv_f16=sv,
+                rowblk_word_offs=rec["rowblk_word_offs"] if rec["per_rowblk_rate"] else None,
                 cache_decoded=cache_decoded,
             )
     return modules

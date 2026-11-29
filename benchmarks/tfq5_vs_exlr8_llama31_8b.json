@@ -1,0 +1,283 @@
+{
+  "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+  "hardware": "Apple M5 Max (40-core Metal GPU, exact 65536-state Viterbi)",
+  "protocol": {
+    "calibration": "WikiText-2 train (64x512 = 32768 tokens for exact fp64 Hessians; 32x512 = 16384 tokens for calibration-only K-FAC output gradient variance g_r)",
+    "evaluation": "WikiText-2 test (16x1024 = 16384 tokens, exact fp64 full-vocab KL & Top-1 vs BF16 Gold)",
+    "equilibration": "4-step Sinkhorn su/sv (exact fp16) + 128x128 block Sylvester Hadamard",
+    "ldlq": "Exact damped Block-16 backward LDLQ + h_col-weighted exact 65536-state Viterbi (shared Cholesky L across EXLR8 & TFQ5)",
+    "polish": "2-step alternating coordinate-descent scale polish over exact fp16 (S_blk, sv, su) \u2014 zero extra bits, applied identically to EXLR8 and TFQ5",
+    "knapsack": "Calibration-only exact LDLQ Schur-complement K-FAC second-order Fisher loss (verified r=0.99913 vs post-Viterbi) lower-convex-hull marginal-utility knapsack at per-128-row-block granularity (exact 2.500 bpw budget, identical solver for EXLR8 and TFQ5)",
+    "total_layers": 32,
+    "total_linears": 224
+  },
+  "bf16_ppl": 7.4858288821836805,
+  "runs": [
+    {
+      "id": "exlr8_k2_std",
+      "label": "EXLR8 2.0b (standard)",
+      "family": "EXLR8",
+      "bpw": 2.0,
+      "polished": false,
+      "ppl": 10.410892331390674,
+      "delta_ppl": 2.925063449206993,
+      "kl": 0.34191608523596145,
+      "top1": 0.7620356793743891,
+      "mean_proxy_err": 0.015501851006577892,
+      "eval_time_s": 9.08
+    },
+    {
+      "id": "exlr8_k2_pol",
+      "label": "EXLR8 2.0b (+ 2-step CD polish)",
+      "family": "EXLR8",
+      "bpw": 2.0,
+      "polished": true,
+      "ppl": 10.439733247541088,
+      "delta_ppl": 2.953904365357408,
+      "kl": 0.3434256069101707,
+      "top1": 0.7617913000977518,
+      "mean_proxy_err": 0.015461563740538102,
+      "eval_time_s": 8.6
+    },
+    {
+      "id": "tfq5_k2_std",
+      "label": "TFQ5 2.0b (standard)",
+      "family": "TFQ5",
+      "bpw": 2.0,
+      "polished": false,
+      "ppl": 10.34871826614089,
+      "delta_ppl": 2.86288938395721,
+      "kl": 0.32972493538975595,
+      "top1": 0.772238514173998,
+      "mean_proxy_err": 0.01451148195071994,
+      "eval_time_s": 8.62
+    },
+    {
+      "id": "tfq5_k2_pol",
+      "label": "TFQ5 2.0b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 2.0,
+      "polished": true,
+      "ppl": 10.34562487064413,
+      "delta_ppl": 2.8597959884604496,
+      "kl": 0.3287689010977364,
+      "top1": 0.7730327468230694,
+      "mean_proxy_err": 0.014475028772592071,
+      "eval_time_s": 8.55
+    },
+    {
+      "id": "exlr8_mixed_2_3_std",
+      "label": "EXLR8 {2,3} mixed (standard)",
+      "family": "EXLR8",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 8.627005754345547,
+      "delta_ppl": 1.141176872161866,
+      "kl": 0.14855791455635545,
+      "top1": 0.8459799608993157,
+      "mean_proxy_err": 0.007817235209752431,
+      "eval_time_s": 9.55,
+      "allowed_rates": [
+        2.0,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss_prior": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.5,
+          "3.0": 0.5
+        },
+        "rate_rowblk_counts": {
+          "2.0": 5516,
+          "3.0": 5236
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.5547,
+          "gate_proj": 2.2531,
+          "k_proj": 2.8516,
+          "o_proj": 2.6289,
+          "q_proj": 2.1826,
+          "up_proj": 2.6853,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "exlr8_mixed_2_3_pol",
+      "label": "EXLR8 {2,3} mixed (+ 2-step CD)",
+      "family": "EXLR8",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 8.623988822243247,
+      "delta_ppl": 1.138159940059566,
+      "kl": 0.14765977096307917,
+      "top1": 0.845491202346041,
+      "mean_proxy_err": 0.007801411232216131,
+      "eval_time_s": 9.47,
+      "allowed_rates": [
+        2.0,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss_prior": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.5,
+          "3.0": 0.5
+        },
+        "rate_rowblk_counts": {
+          "2.0": 5516,
+          "3.0": 5236
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.5547,
+          "gate_proj": 2.2531,
+          "k_proj": 2.8516,
+          "o_proj": 2.6289,
+          "q_proj": 2.1826,
+          "up_proj": 2.6853,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_std",
+      "label": "TFQ5 {2,2.5,3} mixed (standard)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 8.528779188349032,
+      "delta_ppl": 1.042950306165352,
+      "kl": 0.12327255491619472,
+      "top1": 0.8541055718475073,
+      "mean_proxy_err": 0.006616798294268834,
+      "eval_time_s": 9.86,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss_prior": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.2061,
+          "2.5": 0.5878,
+          "3.0": 0.2061
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2411,
+          "2.5": 6020,
+          "3.0": 2321
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.5176,
+          "gate_proj": 2.3636,
+          "k_proj": 2.8418,
+          "o_proj": 2.6499,
+          "q_proj": 2.1899,
+          "up_proj": 2.6045,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_pol",
+      "label": "TFQ5 {2,2.5,3} mixed (+ 2-step CD)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 8.52673649913749,
+      "delta_ppl": 1.0409076169538096,
+      "kl": 0.1225268010158661,
+      "top1": 0.8552663734115347,
+      "mean_proxy_err": 0.006604709451266899,
+      "eval_time_s": 9.0,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss_prior": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.2061,
+          "2.5": 0.5878,
+          "3.0": 0.2061
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2411,
+          "2.5": 6020,
+          "3.0": 2321
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.5176,
+          "gate_proj": 2.3636,
+          "k_proj": 2.8418,
+          "o_proj": 2.6499,
+          "q_proj": 2.1899,
+          "up_proj": 2.6045,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "exlr8_k3_std",
+      "label": "EXLR8 3.0b (standard)",
+      "family": "EXLR8",
+      "bpw": 3.0,
+      "polished": false,
+      "ppl": 7.967325279451598,
+      "delta_ppl": 0.48149639726791715,
+      "kl": 0.06759387164327497,
+      "top1": 0.8930840664711632,
+      "mean_proxy_err": 0.003801267891039168,
+      "eval_time_s": 9.66
+    },
+    {
+      "id": "exlr8_k3_pol",
+      "label": "EXLR8 3.0b (+ 2-step CD polish)",
+      "family": "EXLR8",
+      "bpw": 3.0,
+      "polished": true,
+      "ppl": 7.978148773747753,
+      "delta_ppl": 0.4923198915640725,
+      "kl": 0.06772420888404124,
+      "top1": 0.89338954056696,
+      "mean_proxy_err": 0.003795189281090318,
+      "eval_time_s": 9.94
+    },
+    {
+      "id": "tfq5_k3_std",
+      "label": "TFQ5 3.0b (standard)",
+      "family": "TFQ5",
+      "bpw": 3.0,
+      "polished": false,
+      "ppl": 7.983969004757666,
+      "delta_ppl": 0.4981401225739859,
+      "kl": 0.06226247752149922,
+      "top1": 0.893022971652004,
+      "mean_proxy_err": 0.003589272214780464,
+      "eval_time_s": 8.79
+    },
+    {
+      "id": "tfq5_k3_pol",
+      "label": "TFQ5 3.0b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 3.0,
+      "polished": true,
+      "ppl": 7.988337304446849,
+      "delta_ppl": 0.5025084222631682,
+      "kl": 0.062180359338151484,
+      "top1": 0.8945503421309873,
+      "mean_proxy_err": 0.003583427428143945,
+      "eval_time_s": 8.8
+    }
+  ]
+}

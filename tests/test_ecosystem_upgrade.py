@@ -812,7 +812,7 @@ def test_tfq3_eval_end_to_end() -> None:
 def test_package_exports() -> None:
     import tfq3
 
-    assert tfq3.__version__ == "4.0.0"
+    assert tfq3.__version__ == "4.1.0"
     for attr in ("tfq3_eval", "tfq_moe", "tfq_mps", "tfq_torch", "tfq3_quant", "Tfq4LinearMethod", "Tfq3MoeMethod", "load_tfq3_moe_weights"):
         assert hasattr(tfq3, attr), f"tfq3 missing exported symbol {attr}"
     print("PASS Test 5: tfq3 v3.1.0 package exports verified")

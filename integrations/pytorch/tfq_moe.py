@@ -1382,7 +1382,9 @@ class TfpwCheckpoint:
 # TFQ5 Mixed-Projection & Mixed-Expert Routed MoE (`Tfq5MoE`, 1.5..5.0 bpw)
 # ============================================================================
 
-_TFQ5_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w3|w2)$")
+_TFQ5_EXPERT_KEY_RE = re.compile(
+    r"(?:(?:^|\.)experts\.(\d+)\.(gate_proj|up_proj|down_proj|w1|w3|w2)|^e(\d+)\.(gate|up|down))$"
+)
 
 
 @dataclass
@@ -1533,10 +1535,13 @@ class Tfq5MoE(nn.Module):
         grouped: dict[int, dict[str, _tfq_torch.Tfq5Linear]] = {}
         role_map = {
             "gate_proj": "gate",
+            "gate": "gate",
             "w1": "gate",
             "up_proj": "up",
+            "up": "up",
             "w3": "up",
             "down_proj": "down",
+            "down": "down",
             "w2": "down",
         }
         for name, mod in mods.items():
@@ -1545,8 +1550,12 @@ class Tfq5MoE(nn.Module):
             m = _TFQ5_EXPERT_KEY_RE.search(name)
             if not m:
                 continue
-            e_idx = int(m.group(1))
-            role = role_map[m.group(2)]
+            if m.group(1) is not None:
+                e_idx = int(m.group(1))
+                role = role_map[m.group(2)]
+            else:
+                e_idx = int(m.group(3))
+                role = role_map[m.group(4)]
             grouped.setdefault(e_idx, {})[role] = mod
 
         if not grouped:
@@ -1583,9 +1592,8 @@ class Tfq5MoE(nn.Module):
 
     def avg_bpw(self) -> float:
         """Mean quantization rate in bits per weight across all experts and all 3 projections."""
-        rates = self.expert_rates()
-        tot = sum(g + u + d for g, u, d in rates)
-        return tot / (6.0 * float(len(rates)))
+        tot = sum(exp["gate"].bpw + exp["up"].bpw + exp["down"].bpw for exp in self.experts)
+        return tot / (3.0 * float(len(self.experts)))
 
     def decode_expert(
         self,

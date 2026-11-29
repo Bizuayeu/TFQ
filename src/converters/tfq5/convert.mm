@@ -1,9 +1,14 @@
 // ============================================================================
 // TFQ5 (Weyl-Golden-Angle 16-bit Gaussian Trellis, 1.5..5.0 bpw)
-// Model-Agnostic Apple Silicon Metal GPU Converter
+// Model-Agnostic Apple Silicon Metal GPU Converter (v4.1)
 //
 // Features:
-//   - Unified rate ladder: --bits 1.5|2|2.5|3|3.5|4|4.5|5 (rate_x2 = 3..10)
+//   - Unified 0.5 bpw rate ladder: --bits 1.5|2|2.5|3|3.5|4|4.5|5 (rate_x2 = 3..10)
+//   - Per-128-row-block mixed widths (FLAG_PER_ROWBLK_RATE):
+//       --rate-plan <tfq5_rate_plan.json>
+//       --target-bpw <f> / --target-gib <f> [--mixed-rowblk] [--min-bits f] [--max-bits f]
+//   - 2-step post-quant coordinate-descent scale polish (S_blk + sv exact LS):
+//       --polish (default ON for --eq sinkhorn or --hessian-dir) / --no-polish
 //   - --quality exact (65,536-state compressed-SMEM Viterbi) or fast (top-1024 beam)
 //   - --eq none|signs|sinkhorn (default signs; 4-step deterministic Sinkhorn in su_sv)
 //   - --hessian-dir DIR (optional tfq_hessian_v1 loader + Block-16 backward LDLQ)
@@ -19,15 +24,12 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <map>
-#include <set>
 #include <string>
 #include <vector>
-#include "../generic/planner.hpp"
-#include "tfq5_format.hpp"
+#include "tfq5_common.hpp"
 
 namespace fs = std::filesystem;
+using namespace tfq5_conv;
 
 struct Tfq5MatParams     { uint32_t R, C, rate_x2; float cb_scale; };
 struct Tfq5ScaleParams   { uint32_t n_blocks; float cb_scale; };
@@ -36,481 +38,6 @@ struct Tfq5VitParams {
     uint32_t num_tiles, k_even, k_odd, rate_x2;
     uint32_t use_hweight, write_q, bp_stride, pad0;
 };
-
-static inline float rate_mse_factor(uint32_t rate_x2) {
-    static constexpr float kMse[11] = {
-        0.0f, 0.0f, 0.0f,
-        0.140f, // 1.5 bpw
-        0.070f, // 2.0 bpw
-        0.035f, // 2.5 bpw
-        0.018f, // 3.0 bpw
-        0.009f, // 3.5 bpw
-        0.0045f,// 4.0 bpw
-        0.0022f,// 4.5 bpw
-        0.0011f // 5.0 bpw
-    };
-    return (rate_x2 <= 10u) ? kMse[rate_x2] : 0.01f;
-}
-
-static inline double det_sgn(uint32_t seed, uint32_t i) {
-    return ((((seed ^ i) * 2654435761u) >> 31) & 1u) ? -1.0 : 1.0;
-}
-
-static inline std::string make_tfp5_name(const std::string& weight_name) {
-    std::string s = weight_name;
-    if (s.size() > 7 && s.substr(s.size() - 7) == ".weight") s.resize(s.size() - 7);
-    if (s.size() >= 56) s = s.substr(s.size() - 55);
-    return s;
-}
-
-static bool parse_bits_to_rate_x2(const std::string& bv, uint32_t& rate_x2) {
-    if (bv == "1.5" || bv == "1.50") { rate_x2 = 3u; return true; }
-    if (bv == "2" || bv == "2.0" || bv == "2.00") { rate_x2 = 4u; return true; }
-    if (bv == "2.5" || bv == "2.50") { rate_x2 = 5u; return true; }
-    if (bv == "3" || bv == "3.0" || bv == "3.00") { rate_x2 = 6u; return true; }
-    if (bv == "3.5" || bv == "3.50") { rate_x2 = 7u; return true; }
-    if (bv == "4" || bv == "4.0" || bv == "4.00") { rate_x2 = 8u; return true; }
-    if (bv == "4.5" || bv == "4.50") { rate_x2 = 9u; return true; }
-    if (bv == "5" || bv == "5.0" || bv == "5.00") { rate_x2 = 10u; return true; }
-    return false;
-}
-
-static uint64_t tfp5_tensor_est_bytes(uint32_t pad_R, uint32_t pad_C, uint32_t rate_x2, bool has_su_sv) {
-    uint64_t words = tfq5::tensor_u32_words(pad_R, pad_C, rate_x2);
-    uint64_t sc = (uint64_t)(pad_R / 128u) * (pad_C / 128u);
-    uint64_t susv = has_su_sv ? ((uint64_t)pad_R + (uint64_t)pad_C) : 0ull;
-    return words * 4ull + sc * 2ull + susv * 2ull;
-}
-
-static std::vector<std::vector<size_t>> partition_tfq5_shards(
-    const std::vector<tfq_generic::QuantJob>& jobs, uint32_t rate_x2, bool has_su_sv, uint64_t max_shard_bytes
-) {
-    std::vector<std::vector<size_t>> shards;
-    std::vector<size_t> cur;
-    uint64_t cur_bytes = 0;
-    for (size_t i = 0; i < jobs.size(); ++i) {
-        uint64_t b = tfp5_tensor_est_bytes(jobs[i].pad_R, jobs[i].pad_C, rate_x2, has_su_sv);
-        if (!cur.empty() && cur_bytes + b > max_shard_bytes) {
-            shards.push_back(std::move(cur));
-            cur.clear();
-            cur_bytes = 0;
-        }
-        cur.push_back(i);
-        cur_bytes += b;
-    }
-    if (!cur.empty()) shards.push_back(std::move(cur));
-    return shards;
-}
-
-static uint64_t write_tfp5_shard(
-    const std::string& path,
-    const std::vector<tfq5::Tfp5TensorMeta>& metas,
-    const std::vector<uint16_t>& scales,
-    const std::vector<uint16_t>& su_sv,
-    const std::vector<uint32_t>& words
-) {
-    const uint64_t off_meta    = sizeof(tfq5::Tfp5Header);
-    const uint64_t meta_bytes  = (uint64_t)metas.size() * sizeof(tfq5::Tfp5TensorMeta);
-    const uint64_t off_scales  = tfq5::align_up_16k(off_meta + meta_bytes);
-    const uint64_t sc_bytes    = (uint64_t)scales.size() * sizeof(uint16_t);
-    const uint64_t off_su_sv   = tfq5::align_up_16k(off_scales + sc_bytes);
-    const uint64_t susv_bytes  = (uint64_t)su_sv.size() * sizeof(uint16_t);
-    const uint64_t off_weights = tfq5::align_up_16k(off_su_sv + susv_bytes);
-    const uint64_t w_bytes     = (uint64_t)words.size() * sizeof(uint32_t);
-    const uint64_t total_size  = tfq5::align_up_16k(off_weights + w_bytes);
-
-    tfq5::Tfp5Header hdr{};
-    hdr.magic              = tfq5::MAGIC_TFP5;
-    hdr.version            = tfq5::FORMAT_VER;
-    hdr.num_tensors        = (uint32_t)metas.size();
-    hdr.flags              = 0u;
-    hdr.off_meta           = off_meta;
-    hdr.off_scales         = off_scales;
-    hdr.off_su_sv          = off_su_sv;
-    hdr.off_weights        = off_weights;
-    hdr.total_scale_halfs  = (uint64_t)scales.size();
-    hdr.total_weight_words = (uint64_t)words.size();
-
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) { fprintf(stderr, "Cannot open %s for writing\n", path.c_str()); std::exit(1); }
-    auto write_zeros = [&](uint64_t n) {
-        static const uint8_t z[4096] = {};
-        while (n > 0) {
-            size_t c = (size_t)std::min<uint64_t>(n, sizeof(z));
-            tfq_generic::fwrite_or_die(z, c, f, path);
-            n -= c;
-        }
-    };
-    tfq_generic::fwrite_or_die(&hdr, sizeof(hdr), f, path);
-    if (meta_bytes) tfq_generic::fwrite_or_die(metas.data(), (size_t)meta_bytes, f, path);
-    write_zeros(off_scales - (off_meta + meta_bytes));
-    if (sc_bytes) tfq_generic::fwrite_or_die(scales.data(), (size_t)sc_bytes, f, path);
-    write_zeros(off_su_sv - (off_scales + sc_bytes));
-    if (susv_bytes) tfq_generic::fwrite_or_die(su_sv.data(), (size_t)susv_bytes, f, path);
-    write_zeros(off_weights - (off_su_sv + susv_bytes));
-    if (w_bytes) tfq_generic::fwrite_or_die(words.data(), (size_t)w_bytes, f, path);
-    write_zeros(total_size - (off_weights + w_bytes));
-    tfq_generic::fclose_or_die(f, path);
-    return total_size;
-}
-
-static void init_safetensors_input(tfq_generic::SafetensorsDir& st, const std::string& input_path) {
-    struct stat sb{};
-    if (stat(input_path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode)) {
-        fs::path p(input_path);
-        st.dir = p.has_parent_path() ? p.parent_path().string() : ".";
-        st.map_file(p.filename().string());
-    } else {
-        st.init(input_path);
-    }
-}
-
-// ============================================================================
-// Deterministic CPU Equilibration (--eq none | signs | sinkhorn)
-// ============================================================================
-static void compute_equilibration(
-    const tfq_generic::SafetensorsDir& st,
-    const tfq_generic::QuantJob& job,
-    const std::string& eq_mode,
-    uint32_t max_chunk_r,
-    std::vector<uint16_t>& su_f16,
-    std::vector<uint16_t>& sv_f16,
-    std::vector<float>& su_f32,
-    std::vector<float>& sv_f32
-) {
-    const uint32_t R = job.pad_R, C = job.pad_C;
-    su_f16.clear(); sv_f16.clear();
-    su_f32.assign(C, 1.0f);
-    sv_f32.assign(R, 1.0f);
-    if (eq_mode == "none") return;
-
-    su_f16.resize(C);
-    sv_f16.resize(R);
-    if (eq_mode == "signs") {
-        for (uint32_t c = 0; c < C; ++c) {
-            su_f16[c] = tfq5::f32_to_f16_bits((float)det_sgn(0x12345678u, c));
-            su_f32[c] = tfq5::f16_bits_to_f32(su_f16[c]);
-        }
-        for (uint32_t r = 0; r < R; ++r) {
-            sv_f16[r] = tfq5::f32_to_f16_bits((float)det_sgn(0x9E3779B9u, r));
-            sv_f32[r] = tfq5::f16_bits_to_f32(sv_f16[r]);
-        }
-        return;
-    }
-
-    // 4-step deterministic Sinkhorn equilibration in float64 + deterministic signs.
-    std::vector<double> su_mag(C, 1.0), sv_mag(R, 1.0);
-    std::vector<float> chunk;
-    const uint32_t oR = job.orig_R, oC = job.orig_C;
-
-    for (int step = 0; step < 4; ++step) {
-        std::vector<double> row_rms(oR, 0.0);
-        for (uint32_t r0 = 0; r0 < oR; r0 += max_chunk_r) {
-            uint32_t rc = std::min(max_chunk_r, R - r0);
-            uint32_t r_valid = std::min(rc, oR - r0);
-            tfq_generic::decode_chunk_to_f32(st, job, r0, rc, chunk);
-            for (uint32_t r = 0; r < r_valid; ++r) {
-                const float* row = chunk.data() + (size_t)r * C;
-                double inv_sv = 1.0 / sv_mag[r0 + r];
-                double ss = 0.0;
-                for (uint32_t c = 0; c < oC; ++c) {
-                    double v = ((double)row[c] * inv_sv) / su_mag[c];
-                    ss += v * v;
-                }
-                row_rms[r0 + r] = std::sqrt(ss / (double)oC + 1e-12);
-            }
-        }
-        double mean_r = 0.0;
-        for (uint32_t r = 0; r < oR; ++r) mean_r += row_rms[r];
-        mean_r /= (double)oR;
-        if (mean_r > 1e-12) {
-            for (uint32_t r = 0; r < oR; ++r) {
-                double fac = std::sqrt(row_rms[r] / mean_r);
-                fac = std::min(4.0, std::max(0.25, fac));
-                sv_mag[r] = std::min(8.0, std::max(0.125, sv_mag[r] * fac));
-            }
-        }
-
-        std::vector<double> col_ss(oC, 0.0);
-        for (uint32_t r0 = 0; r0 < oR; r0 += max_chunk_r) {
-            uint32_t rc = std::min(max_chunk_r, R - r0);
-            uint32_t r_valid = std::min(rc, oR - r0);
-            tfq_generic::decode_chunk_to_f32(st, job, r0, rc, chunk);
-            for (uint32_t r = 0; r < r_valid; ++r) {
-                const float* row = chunk.data() + (size_t)r * C;
-                double inv_sv = 1.0 / sv_mag[r0 + r];
-                for (uint32_t c = 0; c < oC; ++c) {
-                    double v = ((double)row[c] * inv_sv) / su_mag[c];
-                    col_ss[c] += v * v;
-                }
-            }
-        }
-        std::vector<double> col_rms(oC, 0.0);
-        double mean_c = 0.0;
-        for (uint32_t c = 0; c < oC; ++c) {
-            col_rms[c] = std::sqrt(col_ss[c] / (double)oR + 1e-12);
-            mean_c += col_rms[c];
-        }
-        mean_c /= (double)oC;
-        if (mean_c > 1e-12) {
-            for (uint32_t c = 0; c < oC; ++c) {
-                double fac = std::sqrt(col_rms[c] / mean_c);
-                fac = std::min(4.0, std::max(0.25, fac));
-                su_mag[c] = std::min(8.0, std::max(0.125, su_mag[c] * fac));
-            }
-        }
-    }
-
-    for (uint32_t c = 0; c < C; ++c) {
-        su_f16[c] = tfq5::f32_to_f16_bits((float)(su_mag[c] * det_sgn(0x12345678u, c)));
-        su_f32[c] = tfq5::f16_bits_to_f32(su_f16[c]);
-    }
-    for (uint32_t r = 0; r < R; ++r) {
-        sv_f16[r] = tfq5::f32_to_f16_bits((float)(sv_mag[r] * det_sgn(0x9E3779B9u, r)));
-        sv_f32[r] = tfq5::f16_bits_to_f32(sv_f16[r]);
-    }
-}
-
-// ============================================================================
-// Optional tfq_hessian_v1 Loader & CPU Block-16 Backward LDLQ Support
-// ============================================================================
-struct HessianStore {
-    tfq_generic::SafetensorsDir st;
-    bool loaded = false;
-
-    void init(const std::string& path) {
-        if (path.empty()) return;
-        struct stat sb{};
-        if (stat(path.c_str(), &sb) != 0) {
-            fprintf(stderr, "Hessian path not found: %s\n", path.c_str());
-            std::exit(1);
-        }
-        if (S_ISREG(sb.st_mode)) {
-            fs::path p(path);
-            st.dir = p.has_parent_path() ? p.parent_path().string() : ".";
-            st.map_file(p.filename().string());
-        } else {
-            st.dir = path;
-            std::set<std::string> shard_files;
-            for (const char* idx_nm : {"hessians.safetensors.index.json", "model.safetensors.index.json"}) {
-                std::ifstream idx(st.dir + "/" + idx_nm);
-                if (!idx.good()) continue;
-                std::string txt((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
-                size_t pos = txt.find("\"weight_map\"");
-                if (pos != std::string::npos) {
-                    pos = txt.find('{', pos);
-                    size_t end = txt.find('}', pos);
-                    std::string body = txt.substr(pos + 1, end - pos - 1);
-                    size_t i = 0;
-                    while (i < body.size()) {
-                        size_t q1 = body.find('"', i); if (q1 == std::string::npos) break;
-                        size_t q2 = body.find('"', q1 + 1);
-                        size_t q3 = body.find('"', q2 + 1);
-                        size_t q4 = body.find('"', q3 + 1);
-                        if (q4 == std::string::npos) break;
-                        shard_files.insert(body.substr(q3 + 1, q4 - q3 - 1));
-                        i = q4 + 1;
-                    }
-                }
-                if (!shard_files.empty()) break;
-            }
-            if (shard_files.empty()) {
-                DIR* d = opendir(st.dir.c_str());
-                if (!d) { fprintf(stderr, "Cannot open Hessian dir: %s\n", st.dir.c_str()); std::exit(1); }
-                while (auto* ent = readdir(d)) {
-                    std::string fn = ent->d_name;
-                    if (fn.size() > 12 && fn.substr(fn.size() - 12) == ".safetensors") shard_files.insert(fn);
-                }
-                closedir(d);
-            }
-            for (const auto& fn : shard_files) st.map_file(fn);
-        }
-        loaded = !st.tensors.empty();
-    }
-
-    std::string resolve_key(const std::string& weight_name) const {
-        if (!loaded) return "";
-        if (st.has(weight_name)) return weight_name;
-        std::string base = weight_name;
-        if (base.size() > 7 && base.substr(base.size() - 7) == ".weight") base.resize(base.size() - 7);
-        if (st.has(base)) return base;
-        if (st.has(base + ".weight")) return base + ".weight";
-        // Shared gate_up fallback for gate_proj / up_proj / gate / up
-        auto ends_with = [](const std::string& s, const char* suf) {
-            size_t sl = std::strlen(suf);
-            return s.size() > sl && s.compare(s.size() - sl, sl, suf) == 0;
-        };
-        for (const char* suf : {".gate_proj", ".up_proj", ".gate", ".up"}) {
-            if (ends_with(base, suf)) {
-                std::string pfx = base.substr(0, base.size() - std::strlen(suf));
-                if (st.has(pfx + ".gate_up")) return pfx + ".gate_up";
-                // Experts shared key: strip ".<eid>"
-                size_t dot = pfx.rfind('.');
-                if (dot != std::string::npos) {
-                    std::string epfx = pfx.substr(0, dot);
-                    if (st.has(epfx + ".gate_up")) return epfx + ".gate_up";
-                    if (st.has(epfx + ".w13")) return epfx + ".w13";
-                }
-            }
-        }
-        return "";
-    }
-
-    bool load_matrix(const std::string& key, uint32_t orig_C, uint32_t pad_C, std::vector<double>& H_out) const {
-        if (key.empty() || !st.has(key)) return false;
-        const auto& ti = st.tensors.at(key);
-        if (ti.shape.size() != 2 || ti.shape[0] != orig_C || ti.shape[1] != orig_C) return false;
-        const uint8_t* ptr = st.data_ptr(ti);
-        H_out.assign((size_t)pad_C * pad_C, 0.0);
-        for (uint32_t i = orig_C; i < pad_C; ++i) H_out[(size_t)i * pad_C + i] = 1e-4;
-        if (ti.dtype == "F64") {
-            const double* p = reinterpret_cast<const double*>(ptr);
-            for (uint32_t r = 0; r < orig_C; ++r) {
-                std::memcpy(&H_out[(size_t)r * pad_C], p + (size_t)r * orig_C, (size_t)orig_C * sizeof(double));
-            }
-        } else {
-            for (uint32_t r = 0; r < orig_C; ++r) {
-                for (uint32_t c = 0; c < orig_C; ++c) {
-                    H_out[(size_t)r * pad_C + c] = (double)tfq_generic::read_elem_f32(ptr, ti.dtype, (uint64_t)r * orig_C + c);
-                }
-            }
-        }
-        return true;
-    }
-};
-
-static void fwht128_f64_inplace(double* x) {
-    for (int len = 1; len < 128; len <<= 1) {
-        for (int i = 0; i < 128; i += len * 2) {
-            for (int j = 0; j < len; ++j) {
-                double u = x[i + j], v = x[i + j + len];
-                x[i + j] = u + v;
-                x[i + j + len] = u - v;
-            }
-        }
-    }
-    const double inv = 1.0 / std::sqrt(128.0);
-    for (int i = 0; i < 128; ++i) x[i] *= inv;
-}
-
-struct PreparedHessian {
-    uint32_t C = 0;
-    std::vector<double> H_rot;     // [C, C]
-    std::vector<double> C_chol;    // [C, C] lower triangular: H_rot = C_chol * C_chol^T
-    std::vector<float>  h_col;     // [C] normalized per-16-col-block positive weights
-};
-
-static bool prepare_rotated_hessian(
-    const std::vector<double>& H_raw,
-    const std::vector<float>& su_f32,
-    uint32_t C,
-    PreparedHessian& out
-) {
-    out.C = C;
-    out.H_rot.assign((size_t)C * C, 0.0);
-    // Apply su scaling and symmetrize
-    for (uint32_t i = 0; i < C; ++i) {
-        double si = (double)su_f32[i];
-        for (uint32_t j = 0; j < C; ++j) {
-            double h = 0.5 * (H_raw[(size_t)i * C + j] + H_raw[(size_t)j * C + i]);
-            out.H_rot[(size_t)i * C + j] = h * si * (double)su_f32[j];
-        }
-    }
-    // 2D blockwise FWHT-128: rows then cols
-    std::vector<double> tmp(128);
-    for (uint32_t r = 0; r < C; ++r) {
-        for (uint32_t bc = 0; bc < C / 128u; ++bc) {
-            fwht128_f64_inplace(&out.H_rot[(size_t)r * C + bc * 128u]);
-        }
-    }
-    for (uint32_t c = 0; c < C; ++c) {
-        for (uint32_t br = 0; br < C / 128u; ++br) {
-            for (int i = 0; i < 128; ++i) tmp[i] = out.H_rot[(size_t)(br * 128u + i) * C + c];
-            fwht128_f64_inplace(tmp.data());
-            for (int i = 0; i < 128; ++i) out.H_rot[(size_t)(br * 128u + i) * C + c] = tmp[i];
-        }
-    }
-    double sum_d = 0.0;
-    for (uint32_t i = 0; i < C; ++i) {
-        for (uint32_t j = i; j < C; ++j) {
-            double v = 0.5 * (out.H_rot[(size_t)i * C + j] + out.H_rot[(size_t)j * C + i]);
-            out.H_rot[(size_t)i * C + j] = v;
-            out.H_rot[(size_t)j * C + i] = v;
-        }
-        if (out.H_rot[(size_t)i * C + i] <= 0.0) out.H_rot[(size_t)i * C + i] = 1.0;
-        sum_d += out.H_rot[(size_t)i * C + i];
-    }
-    double lam = std::max(0.01 * (sum_d / (double)C), 1e-6);
-    std::vector<double> H_damp = out.H_rot;
-    for (uint32_t i = 0; i < C; ++i) H_damp[(size_t)i * C + i] += lam;
-
-    // Lower Cholesky decomposition with escalating damping fallback
-    out.C_chol.assign((size_t)C * C, 0.0);
-    bool ok = false;
-    for (double mult : {0.0, 1.0, 10.0, 100.0}) {
-        if (mult > 0.0) {
-            for (uint32_t i = 0; i < C; ++i) H_damp[(size_t)i * C + i] += lam * mult;
-        }
-        std::fill(out.C_chol.begin(), out.C_chol.end(), 0.0);
-        ok = true;
-        for (uint32_t i = 0; i < C && ok; ++i) {
-            for (uint32_t j = 0; j <= i; ++j) {
-                double s = H_damp[(size_t)i * C + j];
-                const double* li = &out.C_chol[(size_t)i * C];
-                const double* lj = &out.C_chol[(size_t)j * C];
-                for (uint32_t k = 0; k < j; ++k) s -= li[k] * lj[k];
-                if (i == j) {
-                    if (s <= 1e-18 || !std::isfinite(s)) { ok = false; break; }
-                    out.C_chol[(size_t)i * C + j] = std::sqrt(s);
-                } else {
-                    out.C_chol[(size_t)i * C + j] = s / lj[j];
-                }
-            }
-        }
-        if (ok) break;
-    }
-    if (!ok) {
-        std::fill(out.C_chol.begin(), out.C_chol.end(), 0.0);
-        for (uint32_t i = 0; i < C; ++i) out.C_chol[(size_t)i * C + i] = 1.0;
-    }
-
-    // Per-16-col-block normalized column weights h_col
-    out.h_col.assign(C, 1.0f);
-    for (uint32_t c0 = 0; c0 < C; c0 += 16u) {
-        double w16[16];
-        double mean_w = 0.0;
-        for (uint32_t j = 0; j < 16u; ++j) {
-            double s = 0.0;
-            for (uint32_t k = 0; k <= j; ++k) {
-                double v = out.C_chol[(size_t)(c0 + j) * C + (c0 + k)];
-                s += v * v;
-            }
-            w16[j] = std::max(s, 1e-12);
-            mean_w += w16[j];
-        }
-        mean_w /= 16.0;
-        for (uint32_t j = 0; j < 16u; ++j) {
-            double nw = (mean_w > 0.0) ? (w16[j] / mean_w) : 1.0;
-            out.h_col[c0 + j] = (float)std::min(20.0, std::max(0.05, nw));
-        }
-    }
-    return ok;
-}
-
-static void invert_lower16(const double* C_chol, uint32_t C, uint32_t c0, double inv16[16][16]) {
-    for (int i = 0; i < 16; ++i) {
-        for (int j = 0; j < 16; ++j) inv16[i][j] = 0.0;
-        double diag = C_chol[(size_t)(c0 + i) * C + (c0 + i)];
-        inv16[i][i] = 1.0 / diag;
-        for (int j = 0; j < i; ++j) {
-            double s = 0.0;
-            for (int k = j; k < i; ++k) {
-                s += C_chol[(size_t)(c0 + i) * C + (c0 + k)] * inv16[k][j];
-            }
-            inv16[i][j] = -s / diag;
-        }
-    }
-}
 
 static std::string default_metallib(const char* name) {
     uint32_t sz = 0; _NSGetExecutablePath(nullptr, &sz);
@@ -527,6 +54,9 @@ static void print_usage(FILE* fp) {
         "Usage: tfq5-convert --input DIR_OR_FILE --output DIR\n"
         "                    [--bits 1.5|2|2.5|3|3.5|4|4.5|5] [--quality exact|fast]\n"
         "                    [--eq none|signs|sinkhorn] [--hessian-dir DIR]\n"
+        "                    [--rate-plan JSON] [--target-bpw F] [--target-gib F]\n"
+        "                    [--mixed-rowblk] [--min-bits 1.5] [--max-bits 5.0]\n"
+        "                    [--polish | --no-polish]\n"
         "                    [--head-bits 0|1.5..5] [--max-shard-gib 3.4]\n"
         "                    [--quantize-embed] [--quantize-vision] [--quantize-drafter]\n"
         "                    [--max-tensors N] [--dry-run]\n");
@@ -538,6 +68,11 @@ int main(int argc, char** argv) {
         opt.default_bits = 3;
         opt.head_bits = 0;
         uint32_t rate_x2 = 6u; // 3.0 bpw default
+        uint32_t min_rate_x2 = 3u, max_rate_x2 = 10u;
+        double target_bpw = 0.0, target_gib = 0.0;
+        bool mixed_rowblk = false;
+        std::string rate_plan_path;
+        int polish_opt = -1; // -1 = auto (on for sinkhorn or hessian-dir), 0 = off, 1 = on
         std::string quality = "exact";
         std::string eq_mode = "signs";
         std::string hessian_dir;
@@ -557,6 +92,26 @@ int main(int argc, char** argv) {
                     return 2;
                 }
             }
+            else if (a == "--min-bits" && i + 1 < argc) {
+                std::string bv = argv[++i];
+                if (!parse_bits_to_rate_x2(bv, min_rate_x2)) {
+                    fprintf(stderr, "tfq5-convert: invalid --min-bits '%s'\n", bv.c_str());
+                    return 2;
+                }
+            }
+            else if (a == "--max-bits" && i + 1 < argc) {
+                std::string bv = argv[++i];
+                if (!parse_bits_to_rate_x2(bv, max_rate_x2)) {
+                    fprintf(stderr, "tfq5-convert: invalid --max-bits '%s'\n", bv.c_str());
+                    return 2;
+                }
+            }
+            else if (a == "--target-bpw" && i + 1 < argc) target_bpw = std::stod(argv[++i]);
+            else if (a == "--target-gib" && i + 1 < argc) target_gib = std::stod(argv[++i]);
+            else if (a == "--mixed-rowblk") mixed_rowblk = true;
+            else if (a == "--rate-plan" && i + 1 < argc) rate_plan_path = argv[++i];
+            else if (a == "--polish") polish_opt = 1;
+            else if (a == "--no-polish") polish_opt = 0;
             else if (a == "--quality" && i + 1 < argc) {
                 quality = argv[++i];
                 if (quality != "exact" && quality != "fast") {
@@ -601,21 +156,18 @@ int main(int argc, char** argv) {
             print_usage(stderr);
             return 2;
         }
+        if (min_rate_x2 > max_rate_x2) {
+            fprintf(stderr, "tfq5-convert: --min-bits exceeds --max-bits\n");
+            return 2;
+        }
 
         const bool has_su_sv = (eq_mode != "none");
         const bool is_fast = (quality == "fast");
-        const uint32_t ke = tfq5::rate_k_even(rate_x2);
-        const uint32_t ko = tfq5::rate_k_odd(rate_x2);
-        const uint32_t tw = tfq5::tile_u32_words(rate_x2);
-        const float cb_scale = tfq5::optimal_cb_scale(rate_x2);
-        const float rate_mse = rate_mse_factor(rate_x2);
         const uint64_t max_shard_bytes = (uint64_t)std::max(1.0 * (double)(1ULL << 20), max_shard_gib * (double)(1ULL << 30));
 
         tfq_generic::SafetensorsDir st;
         init_safetensors_input(st, opt.model_dir);
-        // Set opt.model_dir to directory for config copy in packager
-        std::string src_dir = st.dir;
-        opt.model_dir = src_dir;
+        opt.model_dir = st.dir;
 
         auto plan = tfq_generic::build_plan(st, opt);
         if (plan.jobs.empty()) {
@@ -629,22 +181,80 @@ int main(int argc, char** argv) {
             }
             plan.jobs.resize(max_tensors);
         }
-
-        uint64_t est_bytes = 0;
-        for (auto& j : plan.jobs) {
-            j.tfpn_name = make_tfp5_name(j.weight_name);
-            j.bits = rate_x2;
-            est_bytes += tfp5_tensor_est_bytes(j.pad_R, j.pad_C, rate_x2, has_su_sv);
-        }
-        plan.tfq_bytes = est_bytes;
-        auto shards = partition_tfq5_shards(plan.jobs, rate_x2, has_su_sv, max_shard_bytes);
+        for (auto& j : plan.jobs) j.tfpn_name = make_tfp5_name(j.weight_name);
 
         HessianStore hstore;
         if (!hessian_dir.empty()) hstore.init(hessian_dir);
 
-        printf("TFQ5 (%.1f bpw, rate_x2=%u, quality=%s, eq=%s%s) Plan: %zu tensor(s) (%.3f GiB across %zu shard(s)) + %zu residual (%.3f GiB)\n",
-               rate_x2 * 0.5, rate_x2, quality.c_str(), eq_mode.c_str(),
+        const bool do_polish = (polish_opt == 1) || (polish_opt == -1 && (eq_mode == "sinkhorn" || hstore.loaded));
+
+        // Resolve per-tensor / per-128-row-block rate specifications
+        std::vector<TensorRateSpec> rate_specs(plan.jobs.size());
+        RatePlan rplan;
+        if (!rate_plan_path.empty()) {
+            rplan = load_rate_plan_json(rate_plan_path);
+            for (size_t i = 0; i < plan.jobs.size(); ++i) {
+                const auto& j = plan.jobs[i];
+                const RatePlanEntry* e = rplan.lookup(j.weight_name, j.tfpn_name);
+                if (e != nullptr) {
+                    if (e->mixed_rowblk || (!e->rowblk_rates.empty() && e->rate_x2 == 0u)) {
+                        rate_specs[i] = TensorRateSpec::make_mixed(j.pad_R, j.pad_C, e->rowblk_rates, e->mixed_rowblk);
+                    } else if (tfq5::valid_rate_x2(e->rate_x2)) {
+                        rate_specs[i] = TensorRateSpec::make_uniform(j.pad_R, j.pad_C, e->rate_x2);
+                    } else {
+                        rate_specs[i] = TensorRateSpec::make_uniform(j.pad_R, j.pad_C, rate_x2);
+                    }
+                } else {
+                    rate_specs[i] = TensorRateSpec::make_uniform(j.pad_R, j.pad_C, rate_x2);
+                }
+            }
+        } else if (target_bpw > 0.0 || target_gib > 0.0) {
+            auto ks = solve_tfq5_knapsack(
+                st, plan.jobs, hstore, has_su_sv, mixed_rowblk, target_bpw, target_gib,
+                min_rate_x2, max_rate_x2, rate_specs
+            );
+            printf("TFQ5 Knapsack (%s, hessian=%s): achieved=%.4f bpw, proxy distortion -%.2f%% vs uniform\n",
+                   mixed_rowblk ? "rowblk128" : "tensor",
+                   ks.hessian_used ? "yes" : "no",
+                   ks.achieved_bpw, ks.dist_reduction_pct);
+        } else {
+            for (size_t i = 0; i < plan.jobs.size(); ++i) {
+                uint32_t r2_use = rate_x2;
+                if (opt.head_bits > 0u && plan.jobs[i].weight_name.find("lm_head") != std::string::npos) {
+                    r2_use = opt.head_bits;
+                }
+                rate_specs[i] = TensorRateSpec::make_uniform(plan.jobs[i].pad_R, plan.jobs[i].pad_C, r2_use);
+            }
+        }
+
+        uint64_t est_bytes = 0;
+        uint32_t min_r2_used = 10u, max_r2_used = 3u;
+        uint64_t tot_pad_elems = 0;
+        double weighted_bpw_sum = 0.0;
+        size_t n_mixed_tensors = 0;
+        for (size_t i = 0; i < plan.jobs.size(); ++i) {
+            auto& j = plan.jobs[i];
+            const auto& sp = rate_specs[i];
+            j.bits = sp.mixed_rowblk ? 0u : sp.uniform_rate_x2;
+            est_bytes += tfp5_tensor_est_bytes(j.pad_R, j.pad_C, sp, has_su_sv);
+            if (sp.mixed_rowblk) ++n_mixed_tensors;
+            for (uint8_t r : sp.rowblk_rates) {
+                min_r2_used = std::min(min_r2_used, (uint32_t)r);
+                max_r2_used = std::max(max_r2_used, (uint32_t)r);
+            }
+            uint64_t pe = (uint64_t)j.pad_R * (uint64_t)j.pad_C;
+            tot_pad_elems += pe;
+            weighted_bpw_sum += sp.avg_bpw() * (double)pe;
+        }
+        double mean_bpw = (tot_pad_elems > 0) ? (weighted_bpw_sum / (double)tot_pad_elems) : (rate_x2 * 0.5);
+        plan.tfq_bytes = est_bytes;
+        auto shards = partition_tfq5_shards(plan.jobs, rate_specs, has_su_sv, max_shard_bytes);
+
+        printf("TFQ5 (avg %.2f bpw, range %.1f..%.1f, mixed=%zu/%zu, quality=%s, eq=%s%s%s) Plan: %zu tensor(s) (%.3f GiB across %zu shard(s)) + %zu residual (%.3f GiB)\n",
+               mean_bpw, min_r2_used * 0.5, max_r2_used * 0.5, n_mixed_tensors, plan.jobs.size(),
+               quality.c_str(), eq_mode.c_str(),
                hstore.loaded ? ", LDLQ-H" : "",
+               do_polish ? ", polish2" : "",
                plan.jobs.size(), est_bytes / (double)(1ULL << 30), shards.size(),
                plan.residual_names.size(), plan.residual_bytes / (double)(1ULL << 30));
         if (opt.dry_run) return 0;
@@ -665,14 +275,14 @@ int main(int argc, char** argv) {
             if (!pso) { fprintf(stderr, "PSO error %s: %s\n", nm, [[err localizedDescription] UTF8String]); std::exit(1); }
             return pso;
         };
-        id<MTLComputePipelineState> p_rfwht   = mk("tfq5_row_fwht");
-        id<MTLComputePipelineState> p_cfwht   = mk("tfq5_col_fwht_ss");
-        id<MTLComputePipelineState> p_fsc     = mk("tfq5_finalize_scales");
-        id<MTLComputePipelineState> p_extract = mk("tfq5_extract_tiles");
-        id<MTLComputePipelineState> p_vit = is_fast
-            ? mk("tfq5_viterbi_beam1024")
-            : ((ke >= 4u) ? mk("tfq5_viterbi_exact_tg4k")
-                          : ((ke >= 3u) ? mk("tfq5_viterbi_exact_tg8k") : mk("tfq5_viterbi_exact_dev")));
+        id<MTLComputePipelineState> p_rfwht    = mk("tfq5_row_fwht");
+        id<MTLComputePipelineState> p_cfwht    = mk("tfq5_col_fwht_ss");
+        id<MTLComputePipelineState> p_fsc      = mk("tfq5_finalize_scales");
+        id<MTLComputePipelineState> p_extract  = mk("tfq5_extract_tiles");
+        id<MTLComputePipelineState> p_vit_fast = is_fast ? mk("tfq5_viterbi_beam1024") : nil;
+        id<MTLComputePipelineState> p_vit_tg4k = (!is_fast && tfq5::rate_k_even(max_r2_used) >= 4u) ? mk("tfq5_viterbi_exact_tg4k") : nil;
+        id<MTLComputePipelineState> p_vit_tg8k = (!is_fast && tfq5::rate_k_even(min_r2_used) <= 3u && tfq5::rate_k_even(max_r2_used) >= 3u) ? mk("tfq5_viterbi_exact_tg8k") : nil;
+        id<MTLComputePipelineState> p_vit_dev  = (!is_fast && tfq5::rate_k_even(min_r2_used) < 3u) ? mk("tfq5_viterbi_exact_dev") : nil;
         id<MTLCommandQueue> q = [dev newCommandQueue];
 
         fs::create_directories(opt.out_dir);
@@ -695,11 +305,13 @@ int main(int argc, char** argv) {
         const size_t MAX_BLK   = (size_t)(MAX_CHUNK_R / 128u) * (max_pad_C / 128u);
         const size_t MAX_TILES = MAX_BLK * 64ull;
 
-        const uint32_t bp_stride = 65536u >> ke;
-        const size_t per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)bp_stride);
-        const size_t bp_cap = std::min<size_t>(512ull << 20, MAX_TILES * per_tile_bp);
-        uint32_t vit_batch = (uint32_t)std::max<size_t>(1ull, std::min<size_t>(MAX_TILES, bp_cap / per_tile_bp));
-        const bool need_cost_scratch = (!is_fast && ke < 3u);
+        const uint32_t min_ke = tfq5::rate_k_even(min_r2_used);
+        const uint32_t max_bp_stride = 65536u >> min_ke;
+        const uint32_t max_tw = tfq5::tile_u32_words(max_r2_used);
+        const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_stride);
+        const size_t bp_cap = std::min<size_t>(512ull << 20, MAX_TILES * max_per_tile_bp);
+        uint32_t vit_batch = (uint32_t)std::max<size_t>(1ull, std::min<size_t>(MAX_TILES, bp_cap / max_per_tile_bp));
+        const bool need_cost_scratch = (!is_fast && min_ke < 3u);
 
         id<MTLBuffer> b_in    = [dev newBufferWithLength:MAX_ELEMS * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tmp   = [dev newBufferWithLength:MAX_ELEMS * 4ull options:MTLResourceStorageModePrivate];
@@ -710,22 +322,28 @@ int main(int argc, char** argv) {
         id<MTLBuffer> b_drift = [dev newBufferWithLength:MAX_TILES * 4ull options:MTLResourceStorageModeShared];
         const size_t max_hw_tiles = std::max<size_t>(vit_batch, MAX_CHUNK_R / 16u);
         id<MTLBuffer> b_hw    = [dev newBufferWithLength:max_hw_tiles * 256ull * 4ull options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_bp    = [dev newBufferWithLength:(size_t)vit_batch * per_tile_bp options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> b_wout  = [dev newBufferWithLength:(size_t)vit_batch * tw * 4ull options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_bp    = [dev newBufferWithLength:(size_t)vit_batch * max_per_tile_bp options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_wout  = [dev newBufferWithLength:(size_t)vit_batch * max_tw * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_qout  = [dev newBufferWithLength:(size_t)vit_batch * 256ull * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_stats = [dev newBufferWithLength:(size_t)vit_batch * 3ull * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_red_c = [dev newBufferWithLength:(size_t)vit_batch * 8ull * 4ull options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_red_s = [dev newBufferWithLength:(size_t)vit_batch * 8ull * 4ull options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_cost  = need_cost_scratch
-            ? [dev newBufferWithLength:(size_t)vit_batch * 2ull * bp_stride * 2ull options:MTLResourceStorageModePrivate]
+            ? [dev newBufferWithLength:(size_t)vit_batch * 2ull * max_bp_stride * 2ull options:MTLResourceStorageModePrivate]
             : nil;
 
-        auto run_viterbi_batch = [&](uint32_t n_tiles, uint32_t tile_off_elems, uint32_t hw_off_elems, uint32_t drift_off, bool use_hw, bool write_q) {
-            Tfq5VitParams vp{n_tiles, ke, ko, rate_x2, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride, 0u};
+        auto run_viterbi_batch = [&](uint32_t r2_cur, uint32_t n_tiles, uint32_t tile_off_elems, uint32_t hw_off_elems, uint32_t drift_off, bool use_hw, bool write_q) {
+            const uint32_t ke = tfq5::rate_k_even(r2_cur);
+            const uint32_t ko = tfq5::rate_k_odd(r2_cur);
+            const uint32_t bp_stride = 65536u >> ke;
+            id<MTLComputePipelineState> pso = is_fast
+                ? p_vit_fast
+                : ((ke >= 4u) ? p_vit_tg4k : ((ke == 3u) ? p_vit_tg8k : p_vit_dev));
+            Tfq5VitParams vp{n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride, 0u};
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                [enc setComputePipelineState:p_vit];
+                [enc setComputePipelineState:pso];
                 [enc setBuffer:b_tiles offset:(size_t)tile_off_elems * 4ull atIndex:0];
                 [enc setBuffer:b_hw    offset:(size_t)hw_off_elems * 4ull atIndex:1];
                 [enc setBuffer:b_drift offset:(size_t)drift_off * 4ull atIndex:2];
@@ -738,7 +356,7 @@ int main(int argc, char** argv) {
                 if (!is_fast) {
                     [enc setBuffer:b_red_c offset:0 atIndex:9];
                     [enc setBuffer:b_red_s offset:0 atIndex:10];
-                    if (need_cost_scratch) [enc setBuffer:b_cost offset:0 atIndex:11];
+                    if (ke < 3u) [enc setBuffer:b_cost offset:0 atIndex:11];
                 }
                 [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc endEncoding];
@@ -747,10 +365,11 @@ int main(int argc, char** argv) {
             }
         };
 
-        std::vector<float> host_chunk;
+        std::vector<float> host_chunk, orig_chunk;
         std::vector<std::string> shard_names;
         double snr_sum = 0.0;
         uint64_t total_written = 0;
+        PolishStats global_polish{};
 
         for (size_t si = 0; si < shards.size(); ++si) {
             const auto& idxs = shards[si];
@@ -759,13 +378,18 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> all_scales;
             std::vector<uint16_t> all_su_sv;
             std::vector<uint32_t> all_words;
+            std::vector<uint8_t> all_block_meta;
+            std::vector<uint64_t> rel_bmeta_offs;
+            rel_bmeta_offs.reserve(idxs.size());
 
             for (size_t ji : idxs) {
                 auto& j = plan.jobs[ji];
+                const auto& spec = rate_specs[ji];
                 const uint32_t R = j.pad_R, C = j.pad_C;
+                const uint32_t n_br_tot = R / 128u;
                 const uint32_t n_bc = C / 128u;
-                const uint32_t n_sc_tot = (R / 128u) * n_bc;
-                const uint64_t n_w_tot = tfq5::tensor_u32_words(R, C, rate_x2);
+                const uint32_t n_sc_tot = n_br_tot * n_bc;
+                const uint64_t n_w_tot = spec.total_words;
 
                 std::vector<uint16_t> su_f16, sv_f16;
                 std::vector<float> su_f32, sv_f32;
@@ -777,8 +401,9 @@ int main(int argc, char** argv) {
                 m.C          = C;
                 m.orig_R     = j.orig_R;
                 m.orig_C     = j.orig_C;
-                m.rate_x2    = rate_x2;
-                m.flags      = has_su_sv ? (tfq5::FLAG_HAS_SU | tfq5::FLAG_HAS_SV) : 0u;
+                m.rate_x2    = spec.mixed_rowblk ? 0u : spec.uniform_rate_x2;
+                m.flags      = (has_su_sv ? (tfq5::FLAG_HAS_SU | tfq5::FLAG_HAS_SV) : 0u)
+                             | (spec.mixed_rowblk ? tfq5::FLAG_PER_ROWBLK_RATE : 0u);
                 m.sc_off     = (uint32_t)all_scales.size();
                 m.su_off     = has_su_sv ? (uint32_t)all_su_sv.size() : tfq5::NO_VEC;
                 if (has_su_sv) all_su_sv.insert(all_su_sv.end(), su_f16.begin(), su_f16.end());
@@ -788,10 +413,19 @@ int main(int argc, char** argv) {
                 m.word_count = n_w_tot;
                 m.block_meta_off = 0ull;
 
+                if (spec.mixed_rowblk) {
+                    uint64_t rel_off = (uint64_t)all_block_meta.size();
+                    uint64_t bm_bytes = tfq5::rowblk_meta_bytes(n_br_tot);
+                    all_block_meta.resize(all_block_meta.size() + (size_t)bm_bytes, 0u);
+                    tfq5::write_rowblk_meta(spec.rowblk_rates.data(), n_br_tot, n_bc, &all_block_meta[(size_t)rel_off]);
+                    rel_bmeta_offs.push_back(rel_off);
+                } else {
+                    rel_bmeta_offs.push_back(UINT64_MAX);
+                }
+
                 all_scales.resize(all_scales.size() + n_sc_tot, 0u);
                 all_words.resize(all_words.size() + n_w_tot, 0u);
 
-                // Optional Hessian load & preparation
                 PreparedHessian ph;
                 bool use_ldlq = false;
                 if (hstore.loaded) {
@@ -804,6 +438,7 @@ int main(int argc, char** argv) {
                 }
 
                 double tot_sig = 0.0, tot_err = 0.0;
+                PolishStats t_polish{};
 
                 for (uint32_t r0 = 0; r0 < R; r0 += MAX_CHUNK_R) {
                     const uint32_t rc = std::min(MAX_CHUNK_R, R - r0);
@@ -812,6 +447,7 @@ int main(int argc, char** argv) {
                     const uint32_t br_base = r0 / 128u;
 
                     tfq_generic::decode_chunk_to_f32(st, j, r0, rc, host_chunk);
+                    if (do_polish) orig_chunk = host_chunk;
                     if (has_su_sv) {
                         for (uint32_t r = 0; r < rc; ++r) {
                             double sv = (double)sv_f32[r0 + r];
@@ -823,10 +459,8 @@ int main(int argc, char** argv) {
                     }
                     std::memcpy([b_in contents], host_chunk.data(), host_chunk.size() * sizeof(float));
 
-                    Tfq5MatParams mp{rc, C, rate_x2, cb_scale};
-                    Tfq5ScaleParams sp{n_blk, cb_scale};
-                    Tfq5ExtractParams ep{rc, C, rate_x2, rate_mse};
-
+                    // Step 1: Rate-independent 2D FWHT-128 + per-col sum-of-squares
+                    Tfq5MatParams mp{rc, C, spec.uniform_rate_x2, 1.0f};
                     @autoreleasepool {
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -840,17 +474,21 @@ int main(int argc, char** argv) {
                         [enc setBuffer:b_ss offset:0 atIndex:2];  [enc setBytes:&mp length:sizeof(mp) atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake(C, n_br, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                        [enc setComputePipelineState:p_fsc];
-                        [enc setBuffer:b_ss offset:0 atIndex:0]; [enc setBuffer:b_sc offset:0 atIndex:1];
-                        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-                        if (!use_ldlq) {
-                            [enc setComputePipelineState:p_extract];
-                            [enc setBuffer:b_rot offset:0 atIndex:0]; [enc setBuffer:b_sc offset:0 atIndex:1];
-                            [enc setBuffer:b_tiles offset:0 atIndex:2]; [enc setBuffer:b_drift offset:0 atIndex:3];
-                            [enc setBytes:&ep length:sizeof(ep) atIndex:4];
-                            [enc dispatchThreadgroups:MTLSizeMake(n_blk * 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        if (!spec.mixed_rowblk) {
+                            uint32_t r2 = spec.uniform_rate_x2;
+                            Tfq5ScaleParams sp{n_blk, tfq5::optimal_cb_scale(r2)};
+                            Tfq5ExtractParams ep{rc, C, r2, rate_mse_factor(r2)};
+                            [enc setComputePipelineState:p_fsc];
+                            [enc setBuffer:b_ss offset:0 atIndex:0]; [enc setBuffer:b_sc offset:0 atIndex:1];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake(n_blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                            if (!use_ldlq) {
+                                [enc setComputePipelineState:p_extract];
+                                [enc setBuffer:b_rot offset:0 atIndex:0]; [enc setBuffer:b_sc offset:0 atIndex:1];
+                                [enc setBuffer:b_tiles offset:0 atIndex:2]; [enc setBuffer:b_drift offset:0 atIndex:3];
+                                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                                [enc dispatchThreadgroups:MTLSizeMake(n_blk * 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
                         }
                         [enc endEncoding];
                         [cb commit];
@@ -858,49 +496,146 @@ int main(int argc, char** argv) {
                     }
 
                     std::vector<uint16_t> sc_init(n_blk);
-                    std::memcpy(sc_init.data(), [b_sc contents], (size_t)n_blk * sizeof(uint16_t));
+                    if (!spec.mixed_rowblk) {
+                        std::memcpy(sc_init.data(), [b_sc contents], (size_t)n_blk * sizeof(uint16_t));
+                    }
 
                     if (!use_ldlq) {
-                        // Data-free path: run GPU Viterbi over all n_blk * 64 tiles in batches
-                        const uint32_t total_tiles = n_blk * 64u;
-                        std::vector<float> all_stats((size_t)total_tiles * 3ull);
-                        for (uint32_t t0 = 0; t0 < total_tiles; t0 += vit_batch) {
-                            uint32_t nt = std::min(vit_batch, total_tiles - t0);
-                            run_viterbi_batch(nt, t0 * 256u, 0u, t0, false, false);
-                            uint64_t dst_w = m.word_off + ((uint64_t)br_base * n_bc * 64ull + t0) * tw;
-                            std::memcpy(&all_words[dst_w], [b_wout contents], (size_t)nt * tw * sizeof(uint32_t));
-                            std::memcpy(&all_stats[(size_t)t0 * 3ull], [b_stats contents], (size_t)nt * 3ull * sizeof(float));
-                        }
-                        // Closed-form per-128x128-block fp16 scale refinement & exact SNR
-                        for (uint32_t bi = 0; bi < n_blk; ++bi) {
-                            float s_init = tfq5::f16_bits_to_f32(sc_init[bi]);
-                            double sum_xx = 0.0, sum_xq = 0.0, sum_qq = 0.0;
-                            for (uint32_t t = 0; t < 64u; ++t) {
-                                size_t off = ((size_t)bi * 64ull + t) * 3ull;
-                                sum_xx += (double)all_stats[off + 0];
-                                sum_xq += (double)all_stats[off + 1];
-                                sum_qq += (double)all_stats[off + 2];
+                        if (!spec.mixed_rowblk) {
+                            // Fast uniform data-free path (100% bit-identical to v4.0)
+                            const uint32_t r2 = spec.uniform_rate_x2;
+                            const uint32_t tw = tfq5::tile_u32_words(r2);
+                            const uint32_t total_tiles = n_blk * 64u;
+                            std::vector<float> all_stats((size_t)total_tiles * 3ull);
+                            for (uint32_t t0 = 0; t0 < total_tiles; t0 += vit_batch) {
+                                uint32_t nt = std::min(vit_batch, total_tiles - t0);
+                                run_viterbi_batch(r2, nt, t0 * 256u, 0u, t0, false, false);
+                                uint64_t dst_w = m.word_off + ((uint64_t)br_base * n_bc * 64ull + t0) * tw;
+                                std::memcpy(&all_words[dst_w], [b_wout contents], (size_t)nt * tw * sizeof(uint32_t));
+                                std::memcpy(&all_stats[(size_t)t0 * 3ull], [b_stats contents], (size_t)nt * 3ull * sizeof(float));
                             }
-                            uint16_t sc_fin_u16 = sc_init[bi];
-                            if (s_init > 0.0f && sum_qq > 1e-18 && sum_xq > 0.0) {
-                                double s_opt = (double)s_init * (sum_xq / sum_qq);
-                                if (std::isfinite(s_opt) && s_opt > 0.0) {
-                                    sc_fin_u16 = tfq5::f32_to_f16_bits((float)std::min(s_opt, 65504.0));
+                            for (uint32_t bi = 0; bi < n_blk; ++bi) {
+                                float s_init = tfq5::f16_bits_to_f32(sc_init[bi]);
+                                double sum_xx = 0.0, sum_xq = 0.0, sum_qq = 0.0;
+                                for (uint32_t t = 0; t < 64u; ++t) {
+                                    size_t off = ((size_t)bi * 64ull + t) * 3ull;
+                                    sum_xx += (double)all_stats[off + 0];
+                                    sum_xq += (double)all_stats[off + 1];
+                                    sum_qq += (double)all_stats[off + 2];
+                                }
+                                uint16_t sc_fin_u16 = sc_init[bi];
+                                if (s_init > 0.0f && sum_qq > 1e-18 && sum_xq > 0.0) {
+                                    double s_opt = (double)s_init * (sum_xq / sum_qq);
+                                    if (std::isfinite(s_opt) && s_opt > 0.0) {
+                                        sc_fin_u16 = tfq5::f32_to_f16_bits((float)std::min(s_opt, 65504.0));
+                                    }
+                                }
+                                all_scales[m.sc_off + (size_t)br_base * n_bc + bi] = sc_fin_u16;
+                                double si = (double)s_init;
+                                double sf = (double)tfq5::f16_bits_to_f32(sc_fin_u16);
+                                tot_sig += si * si * sum_xx;
+                                double err_b = si * si * sum_xx - 2.0 * si * sf * sum_xq + sf * sf * sum_qq;
+                                tot_err += std::max(err_b, 0.0);
+                            }
+                        } else {
+                            // Per-128-row-block mixed rate data-free path
+                            const uint32_t rb_tiles = n_bc * 64u;
+                            std::vector<float> rb_stats((size_t)rb_tiles * 3ull);
+                            for (uint32_t br = 0; br < n_br; ++br) {
+                                const uint32_t br_glob = br_base + br;
+                                const uint32_t r2 = (uint32_t)spec.rowblk_rates[br_glob];
+                                const uint32_t tw = tfq5::tile_u32_words(r2);
+                                Tfq5ScaleParams sp{n_bc, tfq5::optimal_cb_scale(r2)};
+                                Tfq5ExtractParams ep{128u, C, r2, rate_mse_factor(r2)};
+                                @autoreleasepool {
+                                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                    [enc setComputePipelineState:p_fsc];
+                                    [enc setBuffer:b_ss offset:(size_t)br * n_bc * 128ull * 4ull atIndex:0];
+                                    [enc setBuffer:b_sc offset:0 atIndex:1];
+                                    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                                    [enc dispatchThreadgroups:MTLSizeMake(n_bc, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                                    [enc setComputePipelineState:p_extract];
+                                    [enc setBuffer:b_rot offset:(size_t)br * 128ull * C * 4ull atIndex:0];
+                                    [enc setBuffer:b_sc offset:0 atIndex:1];
+                                    [enc setBuffer:b_tiles offset:0 atIndex:2];
+                                    [enc setBuffer:b_drift offset:0 atIndex:3];
+                                    [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                                    [enc dispatchThreadgroups:MTLSizeMake(rb_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    [enc endEncoding];
+                                    [cb commit];
+                                    [cb waitUntilCompleted];
+                                }
+                                std::memcpy(&sc_init[(size_t)br * n_bc], [b_sc contents], (size_t)n_bc * sizeof(uint16_t));
+
+                                const uint64_t rb_w_base = m.word_off + spec.rowblk_word_offs[br_glob];
+                                for (uint32_t t0 = 0; t0 < rb_tiles; t0 += vit_batch) {
+                                    uint32_t nt = std::min(vit_batch, rb_tiles - t0);
+                                    run_viterbi_batch(r2, nt, t0 * 256u, 0u, t0, false, false);
+                                    std::memcpy(&all_words[rb_w_base + (uint64_t)t0 * tw], [b_wout contents], (size_t)nt * tw * sizeof(uint32_t));
+                                    std::memcpy(&rb_stats[(size_t)t0 * 3ull], [b_stats contents], (size_t)nt * 3ull * sizeof(float));
+                                }
+                                for (uint32_t bc = 0; bc < n_bc; ++bc) {
+                                    float s_init = tfq5::f16_bits_to_f32(sc_init[(size_t)br * n_bc + bc]);
+                                    double sum_xx = 0.0, sum_xq = 0.0, sum_qq = 0.0;
+                                    for (uint32_t t = 0; t < 64u; ++t) {
+                                        size_t off = ((size_t)bc * 64ull + t) * 3ull;
+                                        sum_xx += (double)rb_stats[off + 0];
+                                        sum_xq += (double)rb_stats[off + 1];
+                                        sum_qq += (double)rb_stats[off + 2];
+                                    }
+                                    uint16_t sc_fin_u16 = sc_init[(size_t)br * n_bc + bc];
+                                    if (s_init > 0.0f && sum_qq > 1e-18 && sum_xq > 0.0) {
+                                        double s_opt = (double)s_init * (sum_xq / sum_qq);
+                                        if (std::isfinite(s_opt) && s_opt > 0.0) {
+                                            sc_fin_u16 = tfq5::f32_to_f16_bits((float)std::min(s_opt, 65504.0));
+                                        }
+                                    }
+                                    all_scales[m.sc_off + (size_t)br_glob * n_bc + bc] = sc_fin_u16;
+                                    double si = (double)s_init;
+                                    double sf = (double)tfq5::f16_bits_to_f32(sc_fin_u16);
+                                    tot_sig += si * si * sum_xx;
+                                    double err_b = si * si * sum_xx - 2.0 * si * sf * sum_xq + sf * sf * sum_qq;
+                                    tot_err += std::max(err_b, 0.0);
                                 }
                             }
-                            all_scales[m.sc_off + (size_t)br_base * n_bc + bi] = sc_fin_u16;
-                            double si = (double)s_init;
-                            double sf = (double)tfq5::f16_bits_to_f32(sc_fin_u16);
-                            tot_sig += si * si * sum_xx;
-                            double err_b = si * si * sum_xx - 2.0 * si * sf * sum_xq + sf * sf * sum_qq;
-                            tot_err += std::max(err_b, 0.0);
                         }
                     } else {
-                        // Native Block-16 Backward LDLQ + h_col Weighted Viterbi!
+                        // Native Block-16 Backward LDLQ + h_col Weighted Viterbi (uniform & mixed-rowblk!)
+                        if (spec.mixed_rowblk) {
+                            for (uint32_t br = 0; br < n_br; ++br) {
+                                uint32_t r2 = (uint32_t)spec.rowblk_rates[br_base + br];
+                                Tfq5ScaleParams sp{n_bc, tfq5::optimal_cb_scale(r2)};
+                                @autoreleasepool {
+                                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                    [enc setComputePipelineState:p_fsc];
+                                    [enc setBuffer:b_ss offset:(size_t)br * n_bc * 128ull * 4ull atIndex:0];
+                                    [enc setBuffer:b_sc offset:0 atIndex:1];
+                                    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                                    [enc dispatchThreadgroups:MTLSizeMake(n_bc, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                                    [enc endEncoding];
+                                    [cb commit];
+                                    [cb waitUntilCompleted];
+                                }
+                                std::memcpy(&sc_init[(size_t)br * n_bc], [b_sc contents], (size_t)n_bc * sizeof(uint16_t));
+                            }
+                        }
+
+                        // Group row-blocks in this chunk by rate_x2 (1 group for uniform, <= 8 for mixed)
+                        std::vector<uint32_t> active_rates;
+                        std::vector<uint32_t> rate_brs[11];
+                        for (uint32_t br = 0; br < n_br; ++br) {
+                            uint32_t r2 = (uint32_t)spec.rowblk_rates[br_base + br];
+                            if (rate_brs[r2].empty()) active_rates.push_back(r2);
+                            rate_brs[r2].push_back(br);
+                        }
+                        std::sort(active_rates.begin(), active_rates.end());
+
                         const float* w_rot_orig = (const float*)[b_rot contents];
                         std::vector<double> E((size_t)rc * C, 0.0);
                         std::vector<float> Q_blk((size_t)rc * 128ull, 0.0f);
-                        const uint32_t n_tiles_strip = rc / 16u;
                         float* tiles_ptr = (float*)[b_tiles contents];
                         float* drift_ptr = (float*)[b_drift contents];
                         float* hw_ptr    = (float*)[b_hw contents];
@@ -921,76 +656,82 @@ int main(int argc, char** argv) {
                                     G.assign((size_t)rem_c * 16ull, 0.0);
                                     for (uint32_t k = 0; k < rem_c; ++k) {
                                         const double* ck = &ph.C_chol[(size_t)(c0 + 16u + k) * C + c0];
-                                        for (uint32_t j = 0; j < 16u; ++j) {
+                                        for (uint32_t jj = 0; jj < 16u; ++jj) {
                                             double s = 0.0;
-                                            for (uint32_t m_i = j; m_i < 16u; ++m_i) s += ck[m_i] * inv16[m_i][j];
-                                            G[(size_t)k * 16ull + j] = s;
+                                            for (uint32_t m_i = jj; m_i < 16u; ++m_i) s += ck[m_i] * inv16[m_i][jj];
+                                            G[(size_t)k * 16ull + jj] = s;
                                         }
                                     }
                                 }
 
-                                // Prepare n_tiles_strip = rc/16 tiles in placement(p) order
-                                for (uint32_t t = 0; t < n_tiles_strip; ++t) {
-                                    uint32_t br = t / 8u, tr8 = t % 8u;
-                                    uint32_t bi = br * n_bc + bc;
-                                    float sc = tfq5::f16_bits_to_f32(sc_init[bi]);
-                                    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                                for (uint32_t r2 : active_rates) {
+                                    const uint32_t tw = tfq5::tile_u32_words(r2);
+                                    const float rmse = rate_mse_factor(r2);
+                                    const auto& brs = rate_brs[r2];
+                                    const uint32_t n_tiles_grp = (uint32_t)brs.size() * 8u;
 
-                                    float w_tilde[16][16];
-                                    for (uint32_t rr = 0; rr < 16u; ++rr) {
-                                        uint32_t r = t * 16u + rr;
-                                        for (uint32_t cc = 0; cc < 16u; ++cc) {
-                                            double v = (double)w_rot_orig[(size_t)r * C + (c0 + cc)];
-                                            if (rem_c > 0u) {
-                                                const double* erow = &E[(size_t)r * C + (c0 + 16u)];
-                                                for (uint32_t k = 0; k < rem_c; ++k) v += erow[k] * G[(size_t)k * 16ull + cc];
-                                            }
-                                            w_tilde[rr][cc] = (float)v;
-                                        }
-                                    }
-
-                                    double e_sum = 0.0;
-                                    for (uint32_t p = 0; p < 256u; ++p) {
-                                        uint32_t l = p >> 3, jj = p & 7u;
-                                        uint32_t out_r = (l >> 2) + 8u * (jj >> 2);
-                                        uint32_t in_c  = 2u * (l & 3u) + (jj & 1u) + 8u * ((jj >> 1) & 1u);
-                                        float xv = w_tilde[out_r][in_c] * inv_sc;
-                                        float hw = ph.h_col[c0 + in_c];
-                                        tiles_ptr[(size_t)t * 256ull + p] = xv;
-                                        hw_ptr[(size_t)t * 256ull + p] = hw;
-                                        e_sum += (double)hw * (double)xv * (double)xv;
-                                    }
-                                    drift_ptr[t] = (float)((e_sum / 256.0) * (double)rate_mse);
-                                }
-
-                                // Dispatch Viterbi over n_tiles_strip in batches
-                                for (uint32_t t0 = 0; t0 < n_tiles_strip; t0 += vit_batch) {
-                                    uint32_t nt = std::min(vit_batch, n_tiles_strip - t0);
-                                    run_viterbi_batch(nt, t0 * 256u, t0 * 256u, t0, true, true);
-                                    const uint32_t* wout = (const uint32_t*)[b_wout contents];
-                                    const float* qout = (const float*)[b_qout contents];
-                                    for (uint32_t dt = 0; dt < nt; ++dt) {
-                                        uint32_t t = t0 + dt;
-                                        uint32_t br = t / 8u, tr8 = t % 8u;
+                                    for (uint32_t gi = 0; gi < n_tiles_grp; ++gi) {
+                                        uint32_t br = brs[gi / 8u];
+                                        uint32_t tr8 = gi % 8u;
                                         uint32_t bi = br * n_bc + bc;
-                                        double sc = (double)tfq5::f16_bits_to_f32(sc_init[bi]);
-                                        uint64_t blk_idx = (uint64_t)(br_base + br) * n_bc + bc;
-                                        uint64_t dst_w = m.word_off + (blk_idx * 64ull + 8ull * tc8 + tr8) * tw;
-                                        std::memcpy(&all_words[dst_w], &wout[(size_t)dt * tw], tw * sizeof(uint32_t));
+                                        float sc = tfq5::f16_bits_to_f32(sc_init[bi]);
+                                        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+                                        float w_tilde[16][16];
+                                        for (uint32_t rr = 0; rr < 16u; ++rr) {
+                                            uint32_t r = (br * 8u + tr8) * 16u + rr;
+                                            for (uint32_t cc = 0; cc < 16u; ++cc) {
+                                                double v = (double)w_rot_orig[(size_t)r * C + (c0 + cc)];
+                                                if (rem_c > 0u) {
+                                                    const double* erow = &E[(size_t)r * C + (c0 + 16u)];
+                                                    for (uint32_t k = 0; k < rem_c; ++k) v += erow[k] * G[(size_t)k * 16ull + cc];
+                                                }
+                                                w_tilde[rr][cc] = (float)v;
+                                            }
+                                        }
+
+                                        double e_sum = 0.0;
                                         for (uint32_t p = 0; p < 256u; ++p) {
                                             uint32_t l = p >> 3, jj = p & 7u;
                                             uint32_t out_r = (l >> 2) + 8u * (jj >> 2);
                                             uint32_t in_c  = 2u * (l & 3u) + (jj & 1u) + 8u * ((jj >> 1) & 1u);
-                                            uint32_t r = t * 16u + out_r;
-                                            float qv = qout[(size_t)dt * 256ull + p];
-                                            Q_blk[(size_t)r * 128ull + tc8 * 16u + in_c] = qv;
-                                            E[(size_t)r * C + c0 + in_c] = (double)w_rot_orig[(size_t)r * C + c0 + in_c] - sc * (double)qv;
+                                            float xv = w_tilde[out_r][in_c] * inv_sc;
+                                            float hw = ph.h_col[c0 + in_c];
+                                            tiles_ptr[(size_t)gi * 256ull + p] = xv;
+                                            hw_ptr[(size_t)gi * 256ull + p] = hw;
+                                            e_sum += (double)hw * (double)xv * (double)xv;
+                                        }
+                                        drift_ptr[gi] = (float)((e_sum / 256.0) * (double)rmse);
+                                    }
+
+                                    for (uint32_t t0 = 0; t0 < n_tiles_grp; t0 += vit_batch) {
+                                        uint32_t nt = std::min(vit_batch, n_tiles_grp - t0);
+                                        run_viterbi_batch(r2, nt, t0 * 256u, t0 * 256u, t0, true, true);
+                                        const uint32_t* wout = (const uint32_t*)[b_wout contents];
+                                        const float* qout = (const float*)[b_qout contents];
+                                        for (uint32_t dt = 0; dt < nt; ++dt) {
+                                            uint32_t gi = t0 + dt;
+                                            uint32_t br = brs[gi / 8u];
+                                            uint32_t tr8 = gi % 8u;
+                                            uint32_t bi = br * n_bc + bc;
+                                            double sc = (double)tfq5::f16_bits_to_f32(sc_init[bi]);
+                                            uint64_t rb_w_base = m.word_off + spec.rowblk_word_offs[br_base + br];
+                                            uint64_t dst_w = rb_w_base + ((uint64_t)bc * 64ull + 8ull * tc8 + tr8) * tw;
+                                            std::memcpy(&all_words[dst_w], &wout[(size_t)dt * tw], tw * sizeof(uint32_t));
+                                            for (uint32_t p = 0; p < 256u; ++p) {
+                                                uint32_t l = p >> 3, jj = p & 7u;
+                                                uint32_t out_r = (l >> 2) + 8u * (jj >> 2);
+                                                uint32_t in_c  = 2u * (l & 3u) + (jj & 1u) + 8u * ((jj >> 1) & 1u);
+                                                uint32_t r = (br * 8u + tr8) * 16u + out_r;
+                                                float qv = qout[(size_t)dt * 256ull + p];
+                                                Q_blk[(size_t)r * 128ull + tc8 * 16u + in_c] = qv;
+                                                E[(size_t)r * C + c0 + in_c] = (double)w_rot_orig[(size_t)r * C + c0 + in_c] - sc * (double)qv;
+                                            }
                                         }
                                     }
                                 }
                             }
 
-                            // Closed-form Hessian-optimal per-128x128 scale refinement + E refresh
                             for (uint32_t br = 0; br < n_br; ++br) {
                                 uint32_t bi = br * n_bc + bc;
                                 double num = 0.0, den = 0.0;
@@ -998,12 +739,12 @@ int main(int argc, char** argv) {
                                     uint32_t r = br * 128u + rr;
                                     const float* qrow = &Q_blk[(size_t)r * 128ull];
                                     const float* wrow = &w_rot_orig[(size_t)r * C + bc * 128u];
-                                    for (uint32_t j = 0; j < 128u; ++j) {
+                                    for (uint32_t jj = 0; jj < 128u; ++jj) {
                                         double qh = 0.0;
-                                        const double* hcol_j = &ph.H_rot[(size_t)(bc * 128u + j) * C + bc * 128u];
+                                        const double* hcol_j = &ph.H_rot[(size_t)(bc * 128u + jj) * C + bc * 128u];
                                         for (uint32_t k = 0; k < 128u; ++k) qh += (double)qrow[k] * hcol_j[k];
-                                        num += (double)wrow[j] * qh;
-                                        den += (double)qrow[j] * qh;
+                                        num += (double)wrow[jj] * qh;
+                                        den += (double)qrow[jj] * qh;
                                     }
                                 }
                                 uint16_t sc_fin_u16 = sc_init[bi];
@@ -1026,10 +767,37 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+
+                    // 2-Step Coordinate-Descent Scale Polish (S_blk + sv exact LS in fp64 -> fp16)
+                    if (do_polish) {
+                        polish_chunk_2step(
+                            orig_chunk.data(), r0, rc, j.orig_R, C,
+                            spec, pwv5, has_su_sv, has_su_sv,
+                            su_f32, sv_f16, sv_f32,
+                            all_scales, m.sc_off,
+                            all_words, m.word_off,
+                            use_ldlq ? ph.H_raw.data() : nullptr,
+                            t_polish
+                        );
+                    }
+                }
+
+                if (do_polish && has_su_sv) {
+                    std::memcpy(&all_su_sv[m.sv_off], sv_f16.data(), sv_f16.size() * sizeof(uint16_t));
+                }
+                if (do_polish) {
+                    global_polish.sig_frob        += t_polish.sig_frob;
+                    global_polish.err_frob_before += t_polish.err_frob_before;
+                    global_polish.err_frob_after  += t_polish.err_frob_after;
+                    global_polish.err_h_before    += t_polish.err_h_before;
+                    global_polish.err_h_after     += t_polish.err_h_after;
+                    if (t_polish.has_h) global_polish.has_h = true;
                 }
 
                 m.weight_xxh64 = tfq_xxh64::hash(&all_words[m.word_off], (size_t)(m.word_count * sizeof(uint32_t)));
-                float snr = (tot_sig > 0.0) ? (float)(10.0 * std::log10(tot_sig / std::max(tot_err, 1e-18))) : 0.0f;
+                float snr = do_polish
+                    ? (float)t_polish.snr_after_db()
+                    : ((tot_sig > 0.0) ? (float)(10.0 * std::log10(tot_sig / std::max(tot_err, 1e-18))) : 0.0f);
                 j.snr_db = snr;
                 m.snr_db = snr;
                 snr_sum += snr;
@@ -1039,7 +807,10 @@ int main(int argc, char** argv) {
             char fn[96];
             snprintf(fn, sizeof(fn), "tfq5-%05zu-of-%05zu.tffp5", si + 1, shards.size());
             shard_names.push_back(fn);
-            uint64_t sz = write_tfp5_shard((fs::path(opt.out_dir) / fn).string(), metas, all_scales, all_su_sv, all_words);
+            uint64_t sz = write_tfp5_shard(
+                (fs::path(opt.out_dir) / fn).string(),
+                metas, all_scales, all_su_sv, all_words, all_block_meta, rel_bmeta_offs
+            );
             total_written += sz;
             double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             printf("  wrote %s (%zu tensor(s), %.3f GiB) [%.1fs]\n", fn, metas.size(), sz / (double)(1ULL << 30), dt);
@@ -1051,9 +822,21 @@ int main(int argc, char** argv) {
             st, opt, plan, shard_names, "TFQ5", tfq5::FORMAT_VER, "pw_v5_tables.bin", "tfq5_manifest.json"
         );
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-        printf("TFQ5 Metal DONE: %zu tensor(s) -> %.3f GiB (%zu shard(s), %.1f bpw, %s, eq=%s) | mean SNR=%.2f dB | %.1fs -> %s\n",
+        if (do_polish) {
+            double h_red = (global_polish.has_h && global_polish.err_h_before > 0.0)
+                ? 100.0 * (1.0 - global_polish.err_h_after / global_polish.err_h_before) : 0.0;
+            double frob_red = (global_polish.err_frob_before > 0.0)
+                ? 100.0 * (1.0 - global_polish.err_frob_after / global_polish.err_frob_before) : 0.0;
+            printf("  polish2 gain: SNR %.3f -> %.3f dB (+%.3f dB), frob_err -%.2f%%%s\n",
+                   global_polish.snr_before_db(), global_polish.snr_after_db(),
+                   global_polish.snr_after_db() - global_polish.snr_before_db(),
+                   frob_red,
+                   global_polish.has_h ? ([&](){ static char b[64]; snprintf(b, sizeof(b), ", H_err -%.2f%%", h_red); return b; }()) : "");
+        }
+        printf("TFQ5 Metal DONE: %zu tensor(s) -> %.3f GiB (%zu shard(s), avg %.2f bpw, %s, eq=%s%s) | mean SNR=%.2f dB | %.1fs -> %s\n",
                plan.jobs.size(), total_written / (double)(1ULL << 30), shards.size(),
-               rate_x2 * 0.5, quality.c_str(), eq_mode.c_str(),
+               mean_bpw, quality.c_str(), eq_mode.c_str(),
+               do_polish ? ", polish2" : "",
                snr_sum / plan.jobs.size(), secs, opt.out_dir.c_str());
     }
     return 0;

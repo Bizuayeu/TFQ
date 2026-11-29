@@ -113,6 +113,25 @@ static std::vector<double> ref_dequant_tfq5(
     return Wout;
 }
 
+static std::vector<double> ref_dequant_tfq5_mixed(
+    const uint32_t* W, const uint16_t* scales, const uint16_t* lut_fp16,
+    const uint16_t* su, const uint16_t* sv,
+    const uint8_t* rowblk_rates, const uint64_t* rowblk_woffs,
+    uint32_t N, uint32_t K
+) {
+    const uint32_t nbr = N / 128u, nbc = K / 128u;
+    std::vector<double> Wout((size_t)N * K, 0.0);
+    for (uint32_t br = 0; br < nbr; ++br) {
+        uint32_t r2 = (uint32_t)rowblk_rates[br];
+        auto rb_W = ref_dequant_tfq5(
+            W + rowblk_woffs[br], scales + (size_t)br * nbc, lut_fp16,
+            su, sv ? (sv + (size_t)br * 128u) : nullptr, 128u, K, r2
+        );
+        std::memcpy(&Wout[(size_t)br * 128u * K], rb_W.data(), (size_t)128u * K * sizeof(double));
+    }
+    return Wout;
+}
+
 static inline uint32_t choose_ksplit_metal(uint32_t N, uint32_t K) {
     uint32_t nbr = N / 128u, nbc = K / 128u;
     if (nbc < 2u || nbr >= 160u) return 1u;
@@ -168,6 +187,8 @@ int main(int argc, char** argv) {
 
         id<MTLComputePipelineState> pso_fx = mk("tfq5_fwht_x");
         id<MTLComputePipelineState> pso_fy = mk("tfq5_fwht_y");
+        id<MTLComputePipelineState> pso_dec_mixed = mk("tfq5_decode_mixed");
+        id<MTLComputePipelineState> pso_pre_mixed = mk("tfq5_prefill_mixed");
         id<MTLComputePipelineState> pso_dec[11] = {};
         id<MTLComputePipelineState> pso_pre[11] = {};
         for (uint32_t r = 3; r <= 10; ++r) {
@@ -338,6 +359,92 @@ int main(int argc, char** argv) {
             }
             printf("PASS tfq5_metal (%s: %.1f bpw rate_x2=%2u | r1_sk1=%.8f r1_sk4=%.8f r8_sk4=%.8f pre65=%.8f)\n",
                    [[dev name] UTF8String], rate_x2 * 0.5, rate_x2, c1_1, c1_4, c8_4, c65_p);
+        }
+
+        // 2. Exact fp64 parity on per-128-row-block mixed rates spanning ALL 8 rates [3..10]
+        {
+            const uint32_t MN = 1024u, MK = 512u, MNBR = MN / 128u, MNBC = MK / 128u;
+            const uint8_t m_rates[8] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u};
+            uint64_t m_woffs[9] = {};
+            for (uint32_t br = 0; br < MNBR; ++br) {
+                m_woffs[br + 1u] = m_woffs[br] + (uint64_t)MNBC * 256ull * (uint64_t)m_rates[br];
+            }
+            std::vector<uint32_t> m_W((size_t)m_woffs[MNBR]);
+            std::vector<uint16_t> m_sc((size_t)MNBR * MNBC), m_sv(MN);
+            for (auto& w : m_W)  w = rng();
+            for (auto& s : m_sc) s = tfq5::f32_to_f16_bits(0.02f + 0.04f * ((float)(rng() & 255u) / 255.0f));
+            for (auto& v : m_sv) v = tfq5::f32_to_f16_bits(((rng() & 1u) ? -1.0f : 1.0f) * (0.7f + 0.6f * ((float)(rng() & 255u) / 255.0f)));
+
+            auto W_mref = ref_dequant_tfq5_mixed(m_W.data(), m_sc.data(), pwv5.lut_fp16, h_su.data(), m_sv.data(), m_rates, m_woffs, MN, MK);
+            auto eval_mref = [&](uint32_t rows) {
+                std::vector<double> Yref((size_t)rows * MN, 0.0);
+                for (uint32_t m = 0; m < rows; ++m)
+                    for (uint32_t r = 0; r < MN; ++r) {
+                        double acc = 0.0;
+                        for (uint32_t c = 0; c < MK; ++c)
+                            acc += W_mref[(size_t)r * MK + c] * (double)tfq5::f16_bits_to_f32(h_X[(size_t)m * MK + c]);
+                        Yref[(size_t)m * MN + r] = acc;
+                    }
+                return Yref;
+            };
+
+            id<MTLBuffer> bmW   = [dev newBufferWithBytes:m_W.data()  length:m_W.size() * 4  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmSc  = [dev newBufferWithBytes:m_sc.data() length:m_sc.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmSv  = [dev newBufferWithBytes:m_sv.data() length:m_sv.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmRr  = [dev newBufferWithBytes:m_rates     length:sizeof(m_rates) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmWo  = [dev newBufferWithBytes:m_woffs     length:sizeof(m_woffs) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmYr  = [dev newBufferWithLength:(size_t)MAX_R * MN * 4 * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bmY   = [dev newBufferWithLength:(size_t)MAX_R * MN * 4     options:MTLResourceStorageModeShared];
+
+            auto run_mixed = [&](uint32_t rows, uint32_t ksplit, bool use_prefill) -> std::vector<float> {
+                MetalTfq5Params p{rows, MN, MK, MK, MN, ksplit, 1u, 1u, 0u, 0u};
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso_fx];
+                [enc setBuffer:b_X offset:0 atIndex:0]; [enc setBuffer:b_su offset:0 atIndex:1];
+                [enc setBuffer:b_xr offset:0 atIndex:2]; [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(MK / 128u, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (use_prefill) {
+                    [enc setComputePipelineState:pso_pre_mixed];
+                    [enc setBuffer:bmW offset:0 atIndex:0]; [enc setBuffer:bmSc offset:0 atIndex:1];
+                    [enc setBuffer:b_lut offset:0 atIndex:2]; [enc setBuffer:b_xr offset:0 atIndex:3];
+                    [enc setBuffer:bmY offset:0 atIndex:4]; [enc setBuffer:bmSv offset:0 atIndex:5];
+                    [enc setBuffer:bmRr offset:0 atIndex:6]; [enc setBuffer:bmWo offset:0 atIndex:7];
+                    [enc setBytes:&p length:sizeof(p) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(MN / 128u, (rows + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_dec_mixed];
+                    [enc setBuffer:bmW offset:0 atIndex:0]; [enc setBuffer:bmSc offset:0 atIndex:1];
+                    [enc setBuffer:b_lut offset:0 atIndex:2]; [enc setBuffer:b_xr offset:0 atIndex:3];
+                    [enc setBuffer:(ksplit == 1u ? bmY : bmYr) offset:0 atIndex:4];
+                    [enc setBuffer:bmSv offset:0 atIndex:5];
+                    [enc setBuffer:bmRr offset:0 atIndex:6]; [enc setBuffer:bmWo offset:0 atIndex:7];
+                    [enc setBytes:&p length:sizeof(p) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(MN / 128u, ksplit, (rows + 7u) / 8u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (ksplit > 1u) {
+                        [enc setComputePipelineState:pso_fy];
+                        [enc setBuffer:bmYr offset:0 atIndex:0]; [enc setBuffer:bmSv offset:0 atIndex:1];
+                        [enc setBuffer:bmY offset:0 atIndex:2]; [enc setBytes:&p length:sizeof(p) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(MN / 128u, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                std::vector<float> out((size_t)rows * MN);
+                std::memcpy(out.data(), [bmY contents], out.size() * 4);
+                return out;
+            };
+
+            double mc1_1 = cosine_sim(run_mixed(1u, 1u, false).data(), eval_mref(1u));
+            double mc1_4 = cosine_sim(run_mixed(1u, 4u, false).data(), eval_mref(1u));
+            double mc8_4 = cosine_sim(run_mixed(8u, 4u, false).data(), eval_mref(8u));
+            double mc65  = cosine_sim(run_mixed(65u, 1u, true).data(), eval_mref(65u));
+            if (mc1_1 < 0.999999 || mc1_4 < 0.999999 || mc8_4 < 0.999999 || mc65 < 0.999999) {
+                fprintf(stderr, "FAIL Metal TFQ5 mixed-rowblk [3..10]: r1_sk1=%.8f r1_sk4=%.8f r8_sk4=%.8f pre65=%.8f\n",
+                        mc1_1, mc1_4, mc8_4, mc65);
+                return 1;
+            }
+            printf("PASS tfq5_metal MIXED-ROWBLK (%s: rates=[3..10] avg=3.25 bpw | r1_sk1=%.8f r1_sk4=%.8f r8_sk4=%.8f pre65=%.8f)\n",
+                   [[dev name] UTF8String], mc1_1, mc1_4, mc8_4, mc65);
         }
 
         if (do_bench) {

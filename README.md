@@ -6,11 +6,14 @@
 
 **Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Standalone PyTorch / Hugging Face / vLLM & TensorFold**
 
-- **NEW — `TFQ5` (Weyl Golden-Angle 16-Bit Gaussian Trellis, `1.5 / 2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 4.5 / 5.0 bpw`):** 3-instruction decode (`w = lut2048[(state * 0x61C88647u) >> 21]`), direct `m16n8k16` & FP8 `m16n8k32` Tensor Core kernels on CUDA, Split-K & `BM=64` NAX kernels on Apple Silicon Metal, native `--hessian-dir` Block-16 LDLQ + Sinkhorn `su/sv`, and single-repo multi-profile HTTP Range TP pulling (`tfq3 pull --profile <name|gib> --node R/N` with `XXH64`). **Beats EXLR8 on every metric:** `-12.0%` ΔPPL / `-5.7%` KL at `2.0b`, `-9.1%` ΔPPL / `-5.7%` KL at `3.0b`, **`-39.1%` ΔPPL / `-10.2%` KL at `4.0b`** on full 196-layer `Qwen2.5-1.5B` (plus `2.5b / 3.5b / 4.5b / 5.0b` rates EXLR8 cannot represent), and **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
+- **NEW (`v4.1.0`) — `TFQ5` (Weyl Golden-Angle 16-Bit Gaussian Trellis, `1.5–5.0 bpw` Uniform & Per-128-Row-Block Mixed Widths):** 3-instruction decode (`w = lut2048[(state * 0x61C88647u) >> 21]`), `FLAG_PER_ROWBLK_RATE` `0.5 bpw` Hessian-KL knapsack + 2-step scale polish, frontier MoE converter (Inkling-2, GLM-5.3, FlashNext), direct `m16n8k16` & FP8 `m16n8k32` Tensor Core kernels on CUDA (0 spills), Split-K & `BM=64` NAX kernels on Apple Silicon Metal, native `--hessian-dir` Block-16 LDLQ + Sinkhorn `su/sv`, and single-repo multi-profile HTTP Range TP pulling (`tfq3 pull` / `tensorfold pull --tfq5` with `XXH64`). **Beats EXLR8 on every level (`100%` win rate on full-vocab fp64 KL across all 34 runs):**
+  - **Frontier 8B (`Meta-Llama-3.1-8B-Instruct`, all 224 linears):** at `2.500 bpw` K-FAC mixed, TFQ5 `{2.0, 2.5, 3.0}` cuts exact `128k`-vocab KL **`-17.02%`**, ΔPPL **`-8.54%`**, Top-1 **`+0.98 pp`** vs EXLR8 `{2, 3}` (plus `-4.27%` KL / `-3.19%` ΔPPL at `2.0b` and `-8.19%` KL at `3.0b`).
+  - **`Qwen2.5-1.5B` (all 196 linears):** at `2.500 bpw` K-FAC mixed, TFQ5 `{2.0, 2.5, 3.0}` cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ5 2.50b` beats EXLR8 `{2, 3, 4}` mixed); uniform integer wins `-12.0%` ΔPPL at `2.0b`, `-9.1%` at `3.0b`, **`-39.1%` at `4.0b`**.
+  - **GPU Speed & Live Serving:** **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max), live `Meta-Llama-3.1-8B` `2.50b` mixed at **`50.3 tok/s`** on Apple M5 Max, and full NVIDIA CUDA FP16/FP8 + fused MoE + `--tp 2/4/8` (`cos = 1.0000000`, up to `380.3 GB/s` / `32.11 TFLOPS` FP8 on GB10). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
 - **`TFQ3`** (*3-, 4-, and 5-bit* data-free vector quantization, mixed-bit per layer/expert) and **`TFQ4-E8P`** (`2.001 bpw` 256-entry & `2.251 bpw` 1024-entry True QuIP# $E_8 + \frac{1}{4}$ lattices, standalone or mixed with `4b/3b` TFQ3 in hybrid hot/cold MoE shards).
 
 > **One Checkpoint Format, Byte-Identical Conversion Across Platforms:**
-> The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all 15/15 TFQ5 and 11/11 TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
+> The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all **20/20** TFQ5 dense + mixed-rowblk + MoE and **11/11** TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
 
 ### How TFQ Works (and When to Use Data-Free vs. Calibrated Mode)
 1. **Default mode (`100% data-free`, minutes to convert):** Applies a deterministic **randomized 2D Fast Walsh–Hadamard Transform (`2D FWHT-128`)** to every `128×128` tile, sets the `fp16` block scale to `RMS * shrink`, and encodes 2D weight pairs via a **256-wide beam search** over 32-bit trellis states against one fixed **16 KiB canonical Gaussian codebook** (`pw_v3_tables.bin`). For MoE models without `--trace`, expert sensitivity is scored **100% data-free** from router row L2 norms + expert weight-scale energy ([`src/converters/moe_heat_rank.hpp`](src/converters/moe_heat_rank.hpp)) — never index order.
@@ -34,11 +37,11 @@ curl -fsSL https://raw.githubusercontent.com/ashhart/TFQ/main/install.sh | bash
 ### 2. Convert any Safetensors model (or fit to your exact RAM/VRAM budget)
 
 ```bash
-# TFQ5 Weyl Golden-Angle Trellis (1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5 bpw — beats EXLR8 on quality & speed)
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2.5 --eq sinkhorn                # 2.5 bpw exact 65k Viterbi
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 3 --quality fast                 # fast deterministic beam-1024
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2 --eq sinkhorn --hessian-dir ./H # native GPU Block-16 LDLQ
-tfq3 pull org/model-tfq5 --profile 96g --node 0/2 --out ./rank0              # HTTP Range TP pull + XXH64
+# TFQ5 Weyl Golden-Angle Trellis (1.5–5.0 bpw uniform, per-128-row-block mixed & frontier MoE)
+tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2.5 --eq sinkhorn                                  # 2.5 bpw exact 65k Viterbi
+tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --target-bpw 2.5 --mixed-rowblk --polish   # 0.5 bpw mixed knapsack + CD polish
+tfq3 /path/to/Inkling-2-Mini --format tfq5 --family inkling2 --moe-mode heat43525              # frontier TFQ5 MoE
+tfq3 pull org/model-tfq5 --profile 96g --node 0/2 --out ./rank0                                # HTTP Range TP pull + XXH64
 
 # Convert any model (defaults to 4-bit TFQ3 into ./<ModelName>-TFQ3)
 tfq3 Qwen/Qwen3.8-27B
@@ -155,11 +158,13 @@ make test-tfq4-cuda CUDA_ARCH=sm_121
 
 ## Documentation & Tools
 
+- **[`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md)** — TFQ5 Weyl Golden-Angle 16-bit trellis specification, `FLAG_PER_ROWBLK_RATE` mixed widths, frontier `Llama-3.1-8B` / `Qwen2.5-1.5B` vs EXLR8 receipts, Metal/CUDA speeds, and live TensorFold serving.
 - **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — Mathematical formulation of `2D FWHT-128`, `2D-AffineCoset/half4`, state-hash split-K resume, and Metal/CUDA execution.
 - **[`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md)** — Byte-level binary specification for `PWV3`/`PWV4` tables and `TFPN`/`TFPW`/`TFP4` shards.
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full provenance-tagged benchmarks (`[MEASURED]` / `[SOURCE-INSPECTED]` / `[NOT VERIFIED]`), plus undrafted GB10 dense receipt [`benchmarks/qwen38_27b_gb10_undrafted.json`](benchmarks/qwen38_27b_gb10_undrafted.json).
 - **[`docs/TFQ4_SUB3BIT.md`](docs/TFQ4_SUB3BIT.md)** — Sub-3-bit (`2.001` & `2.251 bpw`) `TFQ4-E8P` lattice format (`table_kind=0/1/2/3`), hybrid hot/cold MoE (`heat432` / `heat43225`), and Metal/CUDA kernels.
 - **[`docs/TENSORFOLD_LOADER_SPEC.md`](docs/TENSORFOLD_LOADER_SPEC.md)** — Runtime integration spec for GLM `--keep-nonmoe-bf16` and Inkling-2 `TFPW` v3 checkpoints.
+- **[`tools/tfq5_knapsack.py`](tools/tfq5_knapsack.py)** & **[`tools/tfq_profiles.py`](tools/tfq_profiles.py)** — `0.5 bpw` Hessian-KL knapsack planner (`tfq3 knapsack`) and single-repo HTTP Range multi-profile / TP puller (`tfq3 pull` / `tfq3 profile-build`).
 - **[`tools/tfq3_eval.py`](tools/tfq3_eval.py)** — `tfq3-eval` CLI for offline `XXH64` inspection, WikiText-2 PPL, paired full-vocab `fp64` KL, throughput benchmarks, and Hugging Face model-card generation.
 - **[`tools/tfq3_hessian.py`](tools/tfq3_hessian.py)** — Optional calibration-aware Hessian-weighted Beam-Viterbi + LDLQ encoder (`TFPN`/`TFP4`) and Safetensors Hessian exporter (`--export-hessians` / `--load-hessians`).
 - **[`tools/bench_quantizers.py`](tools/bench_quantizers.py)** — Reproducible WikiText-2 PPL, full-vocab KL, and real-activation Output SNR benchmark + SHA-256 provenance generator.

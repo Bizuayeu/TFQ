@@ -620,6 +620,125 @@ torch::Tensor tfq5_linear_cuda(
 #endif
 }
 
+torch::Tensor tfq5_linear_mixed_cuda(
+    torch::Tensor x_in,             // [..., orig_c] float16/bfloat16/float32 CUDA
+    torch::Tensor words_u32,        // packed mixed-rowblk TFP5 words CUDA (int32/uint32)
+    torch::Tensor scales_f16,       // [pad_r/128, pad_c/128] float16 CUDA
+    torch::Tensor lut_f16,          // [2048] float16 OR full pw_v5_tables.bin uint8 CUDA
+    torch::Tensor rowblk_rates_u8,  // [pad_r/128] uint8 CUDA (each in 3..10)
+    torch::Tensor rowblk_woffs_i64, // [pad_r/128 + 1] int64 CUDA
+    int64_t pad_r,
+    int64_t pad_c,
+    int64_t orig_r,
+    c10::optional<torch::Tensor> su_f16 = std::nullopt,
+    c10::optional<torch::Tensor> sv_f16 = std::nullopt
+) {
+    TORCH_CHECK(x_in.is_cuda(), "x_in must be a CUDA tensor");
+    TORCH_CHECK(words_u32.is_cuda() && scales_f16.is_cuda() && lut_f16.is_cuda(), "TFQ5 buffers must be CUDA");
+    TORCH_CHECK(rowblk_rates_u8.is_cuda() && rowblk_woffs_i64.is_cuda(), "TFQ5 mixed rowblk buffers must be CUDA");
+    TORCH_CHECK((pad_r % 128) == 0 && (pad_c % 128) == 0, "pad_r and pad_c must be multiples of 128");
+    const int64_t nbr = pad_r / 128;
+    TORCH_CHECK(rowblk_rates_u8.numel() == nbr && rowblk_rates_u8.scalar_type() == torch::kUInt8,
+                "rowblk_rates_u8 must be uint8[pad_r/128]");
+    TORCH_CHECK(rowblk_woffs_i64.numel() == nbr + 1 && rowblk_woffs_i64.scalar_type() == torch::kInt64,
+                "rowblk_woffs_i64 must be int64[pad_r/128 + 1]");
+
+    const c10::cuda::CUDAGuard device_guard(x_in.device());
+    auto orig_sizes = x_in.sizes().vec();
+    const int64_t orig_c = orig_sizes.back();
+    const int64_t rows = x_in.numel() / orig_c;
+    if (rows == 0) {
+        orig_sizes.back() = orig_r;
+        return torch::empty(orig_sizes, x_in.options());
+    }
+
+    torch::Tensor w_c = words_u32.contiguous();
+    torch::Tensor s_c = scales_f16.contiguous();
+    torch::Tensor lut_c = lut_f16.contiguous();
+    torch::Tensor rr_c = rowblk_rates_u8.contiguous();
+    torch::Tensor ro_c = rowblk_woffs_i64.contiguous();
+
+    const int64_t lut_bytes = lut_c.numel() * lut_c.element_size();
+    const __half* lut_ptr = nullptr;
+    const uint8_t* lut_e4m3_ptr = nullptr;
+    if (lut_bytes == 4096 && lut_c.scalar_type() == torch::kHalf) {
+        lut_ptr = reinterpret_cast<const __half*>(lut_c.data_ptr());
+    } else if (lut_bytes >= 64 + 4096 && lut_c.scalar_type() == torch::kUInt8) {
+        lut_ptr = reinterpret_cast<const __half*>(lut_c.data_ptr<uint8_t>() + 64);
+        if (lut_bytes >= 64 + 4096 + 2048) {
+            lut_e4m3_ptr = lut_c.data_ptr<uint8_t>() + 64 + 4096;
+        }
+    } else {
+        TORCH_CHECK(false, "lut_f16 must be float16[2048] or pw_v5_tables.bin uint8 buffer");
+    }
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+#ifdef TFQ5_CUDA_AVAILABLE
+    torch::Tensor x2d_bf16 = x_in.to(torch::kBFloat16).contiguous().view({rows, orig_c});
+    if (orig_c < pad_c) {
+        x2d_bf16 = torch::nn::functional::pad(x2d_bf16, torch::nn::functional::PadFuncOptions({0, pad_c - orig_c}));
+    }
+    torch::Tensor su_buf, sv_buf;
+    const __half* su_ptr = nullptr;
+    const __half* sv_ptr = nullptr;
+    if (su_f16.has_value() && su_f16->defined()) {
+        su_buf = su_f16->to(x_in.device(), torch::kFloat16).contiguous().reshape({-1});
+        if (su_buf.numel() < pad_c) {
+            su_buf = torch::nn::functional::pad(su_buf, torch::nn::functional::PadFuncOptions({0, pad_c - su_buf.numel()}), "constant", 1.0);
+        }
+        su_ptr = reinterpret_cast<const __half*>(su_buf.data_ptr());
+    }
+    if (sv_f16.has_value() && sv_f16->defined()) {
+        sv_buf = sv_f16->to(x_in.device(), torch::kFloat16).contiguous().reshape({-1});
+        if (sv_buf.numel() < pad_r) {
+            sv_buf = torch::nn::functional::pad(sv_buf, torch::nn::functional::PadFuncOptions({0, pad_r - sv_buf.numel()}), "constant", 1.0);
+        }
+        sv_ptr = reinterpret_cast<const __half*>(sv_buf.data_ptr());
+    }
+    auto opts_bf16 = x_in.options().dtype(torch::kBFloat16);
+    auto opts_f16  = x_in.options().dtype(torch::kFloat16);
+    auto opts_f32  = x_in.options().dtype(torch::kFloat32);
+    torch::Tensor y_pad = torch::empty({rows, pad_r}, opts_bf16);
+    torch::Tensor xrot  = torch::empty({rows, pad_c}, opts_f16);
+    size_t yr_elems = (rows <= 16) ? tfq5_cuda::required_yr_elems(static_cast<uint32_t>(rows), static_cast<uint32_t>(pad_r), static_cast<uint32_t>(pad_c)) : 0ull;
+    torch::Tensor yr;
+    if (yr_elems > 0ull) yr = torch::empty({static_cast<int64_t>(yr_elems)}, opts_f32);
+
+    cudaError_t err = tfq5_cuda::launch_dense_bf16_mixed_rowblk(
+        reinterpret_cast<const uint32_t*>(w_c.data_ptr()),
+        reinterpret_cast<const __half*>(s_c.data_ptr()),
+        reinterpret_cast<const uint16_t*>(lut_ptr),
+        lut_e4m3_ptr,
+        su_ptr,
+        sv_ptr,
+        rr_c.data_ptr<uint8_t>(),
+        reinterpret_cast<const uint64_t*>(ro_c.data_ptr<int64_t>()),
+        reinterpret_cast<const uint16_t*>(x2d_bf16.data_ptr()),
+        y_pad.data_ptr(),
+        reinterpret_cast<__half*>(xrot.data_ptr()),
+        (yr_elems > 0ull) ? yr.data_ptr<float>() : nullptr,
+        yr_elems,
+        static_cast<uint32_t>(rows),
+        static_cast<uint32_t>(pad_r),
+        static_cast<uint32_t>(pad_c),
+        static_cast<uint32_t>(pad_c),
+        static_cast<uint32_t>(pad_r),
+        false,
+        lut_e4m3_ptr != nullptr,
+        0u,
+        0u,
+        stream
+    );
+    TORCH_CHECK(err == cudaSuccess, "tfq5 CUDA mixed-rowblk dense launch failed: ", cudaGetErrorString(err));
+    torch::Tensor y_out = (orig_r < pad_r) ? y_pad.slice(1, 0, orig_r).contiguous() : y_pad;
+    orig_sizes.back() = orig_r;
+    return y_out.view(orig_sizes).to(x_in.scalar_type());
+#else
+    TORCH_CHECK(false, "tfq5_linear_mixed requires tfq5_cuda.cuh (TFQ5_CUDA_AVAILABLE)");
+#endif
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("TFQ4_MAX_TABLE_KIND") = kTfq4MaxTableKind;
     m.attr("TFQ5_CUDA_AVAILABLE") = true;
@@ -683,6 +802,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("scales_f16"),
         py::arg("lut_f16"),
         py::arg("rate_x2"),
+        py::arg("pad_r"),
+        py::arg("pad_c"),
+        py::arg("orig_r"),
+        py::arg("su_f16") = std::nullopt,
+        py::arg("sv_f16") = std::nullopt
+    );
+    m.def(
+        "tfq5_linear_mixed",
+        &tfq5_linear_mixed_cuda,
+        "TFQ5 per-128-row-block mixed-rate (FLAG_PER_ROWBLK_RATE) linear (CUDA, zero warp divergence)",
+        py::arg("x_in"),
+        py::arg("words_u32"),
+        py::arg("scales_f16"),
+        py::arg("lut_f16"),
+        py::arg("rowblk_rates_u8"),
+        py::arg("rowblk_woffs_i64"),
         py::arg("pad_r"),
         py::arg("pad_c"),
         py::arg("orig_r"),

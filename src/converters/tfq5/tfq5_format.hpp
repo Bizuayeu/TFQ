@@ -84,6 +84,10 @@ struct Tfp5TensorMeta {
 };
 static_assert(sizeof(Tfp5TensorMeta) == 128, "Tfp5TensorMeta must be 128 bytes");
 
+static inline uint64_t align_up_8(uint64_t x) {
+    return (x + 7ull) & ~7ull;
+}
+
 static inline uint64_t align_up_16k(uint64_t x) {
     return (x + (uint64_t)ALIGN_16K - 1ull) & ~((uint64_t)ALIGN_16K - 1ull);
 }
@@ -99,6 +103,82 @@ static inline uint32_t block128_u32_words(uint32_t r) { return 64u * 4u * r; } /
 
 static inline uint64_t tensor_u32_words(uint32_t pad_R, uint32_t pad_C, uint32_t rate_x2) {
     return (uint64_t)(pad_R / 128u) * (uint64_t)(pad_C / 128u) * (uint64_t)block128_u32_words(rate_x2);
+}
+
+// ============================================================================
+// Locked FLAG_PER_ROWBLK_RATE Binary ABI Helpers (shared with TensorFold)
+//   Layout at file[meta.block_meta_off] for nbr = R/128, nbc = C/128:
+//     1. uint8_t  rowblk_rates[nbr]                (each in 3..10)
+//     2. uint8_t  pad[(8 - (nbr & 7)) & 7]         (all zero)
+//     3. uint64_t rowblk_word_offs[nbr + 1]        (cumulative u32 words rel to meta.word_off)
+// ============================================================================
+static inline uint64_t rowblk_meta_pad_bytes(uint32_t nbr) {
+    return (8ull - ((uint64_t)nbr & 7ull)) & 7ull;
+}
+
+static inline uint64_t rowblk_meta_bytes(uint32_t nbr) {
+    return align_up_8((uint64_t)nbr) + ((uint64_t)nbr + 1ull) * sizeof(uint64_t);
+}
+
+static inline uint64_t write_rowblk_meta(
+    const uint8_t* rowblk_rates,
+    uint32_t nbr,
+    uint32_t nbc,
+    uint8_t* dst,
+    uint64_t* out_total_words = nullptr
+) {
+    const uint64_t pad = rowblk_meta_pad_bytes(nbr);
+    const uint64_t offs_off = (uint64_t)nbr + pad;
+    if (nbr > 0u) std::memcpy(dst, rowblk_rates, nbr);
+    if (pad > 0ull) std::memset(dst + nbr, 0, (size_t)pad);
+    uint64_t cur = 0ull;
+    for (uint32_t br = 0u; br < nbr; ++br) {
+        std::memcpy(dst + offs_off + (uint64_t)br * sizeof(uint64_t), &cur, sizeof(uint64_t));
+        cur += (uint64_t)nbc * 256ull * (uint64_t)rowblk_rates[br];
+    }
+    std::memcpy(dst + offs_off + (uint64_t)nbr * sizeof(uint64_t), &cur, sizeof(uint64_t));
+    if (out_total_words) *out_total_words = cur;
+    return rowblk_meta_bytes(nbr);
+}
+
+static inline bool validate_rowblk_meta(
+    const uint8_t* buf,
+    size_t buf_bytes,
+    uint32_t nbr,
+    uint32_t nbc,
+    uint64_t expected_word_count,
+    uint8_t* out_rates = nullptr,
+    uint64_t* out_word_offs = nullptr
+) {
+    if (!buf || nbr == 0u || nbc == 0u) return false;
+    const uint64_t need = rowblk_meta_bytes(nbr);
+    if (buf_bytes < need) return false;
+    const uint64_t pad = rowblk_meta_pad_bytes(nbr);
+    const uint64_t offs_off = (uint64_t)nbr + pad;
+    for (uint64_t i = 0ull; i < pad; ++i) {
+        if (buf[nbr + i] != 0u) return false;
+    }
+    uint64_t o0 = 0ull;
+    std::memcpy(&o0, buf + offs_off, sizeof(uint64_t));
+    if (o0 != 0ull) return false;
+    if (out_word_offs) out_word_offs[0] = 0ull;
+
+    uint64_t cur = 0ull;
+    for (uint32_t br = 0u; br < nbr; ++br) {
+        const uint8_t r = buf[br];
+        if (!valid_rate_x2(r)) return false;
+        uint64_t o_cur = 0ull, o_next = 0ull;
+        std::memcpy(&o_cur,  buf + offs_off + (uint64_t)br * sizeof(uint64_t), sizeof(uint64_t));
+        std::memcpy(&o_next, buf + offs_off + (uint64_t)(br + 1u) * sizeof(uint64_t), sizeof(uint64_t));
+        if (o_cur != cur) return false;
+        const uint64_t step = (uint64_t)nbc * 256ull * (uint64_t)r;
+        if (step == 0ull || cur > UINT64_MAX - step) return false;
+        cur += step;
+        if (o_next != cur) return false;
+        if (out_rates) out_rates[br] = r;
+        if (out_word_offs) out_word_offs[br + 1u] = o_next;
+    }
+    return cur == expected_word_count;
 }
 
 static inline float optimal_cb_scale(uint32_t rate_x2) {

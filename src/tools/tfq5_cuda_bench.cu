@@ -118,6 +118,25 @@ static std::vector<double> ref_dequant_tfq5(
     return Wout;
 }
 
+static std::vector<double> ref_dequant_tfq5_mixed(
+    const uint32_t* W, const uint16_t* scales, const uint16_t* lut_fp16,
+    const uint16_t* su, const uint16_t* sv,
+    const uint8_t* rowblk_rates, const uint64_t* rowblk_woffs,
+    uint32_t N, uint32_t K
+) {
+    const uint32_t nbr = N / 128u, nbc = K / 128u;
+    std::vector<double> Wout(static_cast<size_t>(N) * K, 0.0);
+    for (uint32_t br = 0; br < nbr; ++br) {
+        uint32_t r2 = static_cast<uint32_t>(rowblk_rates[br]);
+        auto rb_W = ref_dequant_tfq5(
+            W + rowblk_woffs[br], scales + static_cast<size_t>(br) * nbc, lut_fp16,
+            su, sv ? (sv + static_cast<size_t>(br) * 128u) : nullptr, 128u, K, r2
+        );
+        std::memcpy(&Wout[static_cast<size_t>(br) * 128u * K], rb_W.data(), static_cast<size_t>(128u) * K * sizeof(double));
+    }
+    return Wout;
+}
+
 static double cosine_sim(const float* got, const std::vector<double>& ref) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < ref.size(); ++i) {
@@ -412,6 +431,80 @@ int main(int argc, char** argv) {
         }
         printf("PASS tfq5_cuda (%s SM %d.%d: %.1f bpw r2=%2u | r1=%.8f r16=%.8f fp16_pre65=%.8f fp8_pre65=%.6f)\n",
                prop.name, prop.major, prop.minor, rate_x2 * 0.5, rate_x2, c_r1, c_r16, c_p16, c_p8);
+    }
+
+    // 1b. Per-128-row-block mixed-rate parity spanning ALL 8 rates [3..10]
+    {
+        const uint32_t MN = 1024u, MK = 512u, MNBR = MN / 128u, MNBC = MK / 128u;
+        const uint8_t m_rates[8] = {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u};
+        uint64_t m_woffs[9] = {};
+        for (uint32_t br = 0; br < MNBR; ++br) {
+            m_woffs[br + 1u] = m_woffs[br] + static_cast<uint64_t>(MNBC) * 256ull * static_cast<uint64_t>(m_rates[br]);
+        }
+        std::vector<uint32_t> m_W(static_cast<size_t>(m_woffs[MNBR]));
+        std::vector<uint16_t> m_sc(static_cast<size_t>(MNBR) * MNBC), m_sv(MN);
+        for (auto& w : m_W)  w = rng();
+        for (auto& s : m_sc) s = tfq5::f32_to_f16_bits(0.02f + 0.04f * (static_cast<float>(rng() & 255u) / 255.0f));
+        for (auto& v : m_sv) v = tfq5::f32_to_f16_bits(((rng() & 1u) ? -1.0f : 1.0f) * (0.7f + 0.6f * (static_cast<float>(rng() & 255u) / 255.0f)));
+
+        auto W_mref = ref_dequant_tfq5_mixed(m_W.data(), m_sc.data(), pwv5.lut_fp16, h_su.data(), m_sv.data(), m_rates, m_woffs, MN, MK);
+        auto eval_mref = [&](uint32_t rows) {
+            std::vector<double> Yref(static_cast<size_t>(rows) * MN, 0.0);
+            for (uint32_t m = 0; m < rows; ++m)
+                for (uint32_t r = 0; r < MN; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < MK; ++c)
+                        acc += W_mref[static_cast<size_t>(r) * MK + c] * static_cast<double>(tfq5::f16_bits_to_f32(h_X[static_cast<size_t>(m) * MK + c]));
+                    Yref[static_cast<size_t>(m) * MN + r] = acc;
+                }
+            return Yref;
+        };
+
+        uint32_t* dmW = nullptr;
+        __half *dmSc = nullptr, *dmSv = nullptr;
+        uint8_t* dmRr = nullptr;
+        uint64_t* dmWo = nullptr;
+        float *dmYr = nullptr, *dmY = nullptr;
+        CUDA_CHECK(cudaMalloc(&dmW,  m_W.size() * 4));
+        CUDA_CHECK(cudaMalloc(&dmSc, m_sc.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dmSv, m_sv.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dmRr, sizeof(m_rates)));
+        CUDA_CHECK(cudaMalloc(&dmWo, sizeof(m_woffs)));
+        CUDA_CHECK(cudaMalloc(&dmYr, static_cast<size_t>(MAX_R) * MN * 8 * 4));
+        CUDA_CHECK(cudaMalloc(&dmY,  static_cast<size_t>(MAX_R) * MN * 4));
+        CUDA_CHECK(cudaMemcpy(dmW,  m_W.data(),  m_W.size() * 4,  cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dmSc, m_sc.data(), m_sc.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dmSv, m_sv.data(), m_sv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dmRr, m_rates,     sizeof(m_rates), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dmWo, m_woffs,     sizeof(m_woffs), cudaMemcpyHostToDevice));
+
+        auto run_mcos = [&](uint32_t rows, bool use_fp8) {
+            CUDA_CHECK(tfq5_cuda::launch_dense_mixed_rowblk(
+                dmW, dmSc, d_lut16, d_lut8, d_su, dmSv, dmRr, dmWo,
+                d_X, dmY, d_xr, dmYr, static_cast<size_t>(MAX_R) * MN * 8,
+                rows, MN, MK, MK, MN, use_fp8
+            ));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got(static_cast<size_t>(rows) * MN);
+            CUDA_CHECK(cudaMemcpy(got.data(), dmY, got.size() * 4, cudaMemcpyDeviceToHost));
+            return cosine_sim(got.data(), eval_mref(rows));
+        };
+
+        double mc1   = run_mcos(1u, false);
+        double mc16  = run_mcos(16u, false);
+        double mcp16 = run_mcos(65u, false);
+        double mcp8  = has_fp8_tc ? run_mcos(65u, true) : 1.0;
+
+        cudaFree(dmW); cudaFree(dmSc); cudaFree(dmSv); cudaFree(dmRr);
+        cudaFree(dmWo); cudaFree(dmYr); cudaFree(dmY);
+
+        if (mc1 < 0.999999 || mc16 < 0.999999 || mcp16 < 0.999999 || (has_fp8_tc && mcp8 < 0.999)) {
+            fprintf(stderr, "FAIL CUDA TFQ5 mixed-rowblk [3..10]: r1=%.8f r16=%.8f fp16_pre65=%.8f fp8_pre65=%.6f\n",
+                    mc1, mc16, mcp16, mcp8);
+            return 1;
+        }
+        printf("PASS tfq5_cuda MIXED-ROWBLK (%s SM %d.%d: rates=[3..10] avg=3.25 bpw | r1=%.8f r16=%.8f fp16_pre65=%.8f fp8_pre65=%.6f)\n",
+               prop.name, prop.major, prop.minor, mc1, mc16, mcp16, mcp8);
     }
 
     if (!test_fused_moe_parity(pwv5, d_lut16)) return 1;

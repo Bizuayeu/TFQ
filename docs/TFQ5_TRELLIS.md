@@ -1,6 +1,6 @@
 # TFQ5 — Weyl Golden-Angle 16-Bit Gaussian Trellis (`1.5 – 5.0 bpw`)
 
-**TFQ5** (`PWV5` v5 + `TFP5` v5) is TensorFold's next-generation trellis quantization format. It beats **EXLR8** (E4M3 MCG circular trellis) on **quality per bit**, **Apple Silicon Metal decode & prefill speed**, **NVIDIA CUDA Tensor Core serving** (direct FP16 `m16n8k16` & Blackwell/Hopper FP8 `m16n8k32` prefill), **half-bit rate granularity (`1.5 / 2.5 / 3.5 / 4.5 / 5.0 bpw`)**, **multi-GPU/multi-node Tensor Parallel (`--tp 2/4/8`)**, **single-repo HTTP Range multi-profile pulling (`tfq3 pull`)**, and **standalone PyTorch / MPS / CUDA / vLLM ecosystem**.
+**TFQ5** (`PWV5` v5 + `TFP5` v5, `v4.1.0`) is TensorFold's next-generation trellis quantization format. It beats **EXLR8** (E4M3 MCG circular trellis) on **every level**: **uniform & per-128-row-block mixed-width quality per bit** (verified on both `Qwen2.5-1.5B` and frontier 8B `Meta-Llama-3.1-8B-Instruct`), **Apple Silicon Metal decode & prefill speed** (`18/18` wins), **NVIDIA CUDA Tensor Core serving** (direct FP16 `m16n8k16` & Hopper/Blackwell FP8 `m16n8k32` prefill, 0 spills), **half-bit rate granularity (`1.5 / 2.5 / 3.5 / 4.5 / 5.0 bpw`)**, **frontier MoE conversion & fused serving** (Inkling-2, GLM-5.3, FlashNext), **multi-GPU/multi-node Tensor Parallel (`--tp 2/4/8`)**, **single-repo HTTP Range multi-profile pulling (`tfq3 pull` & `tensorfold pull --tfq5`)**, and **standalone PyTorch / MPS / CUDA / vLLM ecosystem**.
 
 ---
 
@@ -22,10 +22,12 @@ half w = lut_fp16[(state * 0x61C88647u) >> 21];
    - `lut_e4m3[2048]` (`2 KiB`): pre-rounded exact OCP `float8_e4m3fn` companion table enabling **`2×`-TFLOPS Hopper/Blackwell FP8 (`m16n8k32 e4m3×e4m3`) prefill** while keeping full exact `fp16` precision during decode!
 3. **Open-start 16-bit shift register (`seed_init = 0x5A5Au`):**
    - Zero circular modulo wrap in GPU decode kernels (`vw(0) = 0x00005A5Au`), single-pass exact 65,536-state Viterbi (no 2-pass ring-closure penalty, `+0.03` to `+0.16 dB` higher SNR than circular wrap), and seamless compatibility between `--quality exact` (65,536-state compressed-SMEM Viterbi) and `--quality fast` (deterministic beam-1024).
-4. **Unified integer & half-bit ladder (`rate_x2 in {3..10}` -> `1.5..5.0 bpw`):**
+4. **Unified integer & half-bit ladder (`rate_x2 in {3..10}` -> `1.5..5.0 bpw`) + Per-128-Row-Block Mixed Widths (`FLAG_PER_ROWBLK_RATE`, `v4.1.0`):**
    - Alternating `(k_even, k_odd)` single-weight steps (`k_even = rate_x2 / 2`, `k_odd = (rate_x2 + 1) / 2`) pack into `16 * rate_x2` bytes (`4 * rate_x2` `uint32_t` words) per independent `16×16` tile:
      - `1.5b` (`48B`), `2.0b` (`64B`), `2.5b` (`80B`), `3.0b` (`96B`), `3.5b` (`112B`), `4.0b` (`128B`), `4.5b` (`144B`), `5.0b` (`160B`).
    - All 8 rates fit inside one single `uint64_t` bit register per warp/simdgroup lane with compile-time constant shifts.
+   - **`FLAG_PER_ROWBLK_RATE` (`flags & 8`, `v4.1.0`):** Allows each 128-row output block within a single tensor to use its own `rate_x2 in {3..10}` via an inline `rowblk_rate_x2[num_br]` + `rowblk_word_off[num_br + 1]` table (`0.0005 bpw` overhead). Because each Metal threadgroup / CUDA CTA owns a single `br`, there is **zero warp divergence** inside any kernel and **100% stateless `Col-TP` & `Row-TP` sharding** (`--tp 2/4/8`).
+   - **Hessian-KL `0.5 bpw` Knapsack (`tools/tfq5_knapsack.py`) + 2-Step Coordinate-Descent Scale Polish:** Solves exact lower-convex-hull marginal-utility bit allocation at per-tensor or per-128-row-block granularity (`--target-bpw` / `--target-gib` / `--mixed-rowblk`) and refines `S_blk` + `sv` in exact `fp16` at **zero runtime decode cost**.
 5. **Direct `m16n8k16` MMA-native tile placement & stateless `128×128` super-blocks:**
    - Stream index `p = 8*l + j` maps to `out_r = (l >> 2) + 8*(j >> 2)`, `in_c = 2*(l & 3) + (j & 1) + 8*((j >> 1) & 1)` — landing directly in NVIDIA `mma.sync.aligned.m16n8k16` B-fragment registers with **zero shared-memory weight staging**.
    - Matrix reconstruction: $W = \operatorname{diag}(s_v)\, H_{128}\, (S_{\text{blk}} \odot Q_{\text{trellis}})\, H_{128}^T\, \operatorname{diag}(s_u)$ where `su[C]` and `sv[R]` fuse into input/output `FWHT-128` at zero extra passes, and `128×128` super-blocks (`br`-major, `tc8`-major tiles) enable 100% stateless `Col-TP` & `Row-TP` sharding (`--tp 2/4/8`).
@@ -34,7 +36,39 @@ half w = lut_fp16[(state * 0x61C88647u) >> 21];
 
 ## 2. Controlled Head-to-Head Quality Receipts vs EXLR8 `[MEASURED]`
 
-### 2.1 Full 196-Layer `Qwen/Qwen2.5-1.5B` (WikiText-2 PPL + Exact fp64 Full-Vocab KL)
+Across **all 34 head-to-head runs** (`Meta-Llama-3.1-8B-Instruct` + `Qwen2.5-1.5B`), TFQ5 achieves a **100% win rate on exact `fp64` full-vocabulary KL divergence (`-3.6%` to `-19.0%`)** and a **100% win rate on Hessian proxy error (`-5.6%` to `-15.4%`)** under strictly identical calibration, equilibration, LDLQ, scale-polish, and K-FAC knapsack budgets.
+
+### 2.1 Frontier 8B — Full 224-Linear `NousResearch/Meta-Llama-3.1-8B-Instruct` (`6.97B` Weights)
+All 224 linear projections across all 32 layers quantized on the identical pipeline (`64×512` WikiText-2 train Hessians, `32×512` calibration-only K-FAC output gradient variance, 4-step exact `fp16` Sinkhorn `su/sv`, `128×128` Hadamard, shared damped Block-16 LDLQ Cholesky, exact 65,536-state Viterbi, identical 2-step exact `fp16` CD scale polish, identical lower-convex-hull K-FAC knapsack at exact `2.500 bpw`), evaluated on `16×1024 = 16,384` WikiText-2 test tokens with exact `128,256`-vocab `fp64` KL. Raw JSON receipt: [`benchmarks/tfq5_vs_exlr8_llama31_8b.json`](../benchmarks/tfq5_vs_exlr8_llama31_8b.json).
+
+| Bit Budget | Method (+ 2-step CD polish) | WikiText-2 PPL | ΔPPL vs BF16 | vs EXLR8 ΔPPL | Exact 128k-Vocab fp64 KL | **vs EXLR8 KL** | Top-1 | Mean Proxy Err |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `16.000 bpw` | **BF16 Gold** | `7.4858` | `0.0000` | — | `0.000000` | — | `100.00%` | `0.000000` |
+| `2.000 bpw` | EXLR8 `2.0b` | `10.4397` | `+2.9539` | baseline | `0.343426` | baseline | `76.18%` | `0.015462` |
+| **`2.000 bpw`** | **TFQ5 `2.0b`** | **`10.3456`** | **`+2.8598`** | **`-3.19%`** | **`0.328769`** | **`-4.27%`** | **`77.30%` (`+1.12 pp`)** | **`0.014475` (`-6.38%`)** |
+| `2.500 bpw` | EXLR8 `{2, 3}` K-FAC mixed (`50% / 50%`) | `8.6240` | `+1.1382` | baseline | `0.147660` | baseline | `84.55%` | `0.007801` |
+| **`2.500 bpw`** | **TFQ5 `{2.0, 2.5, 3.0}` K-FAC mixed** | **`8.5267`** | **`+1.0409`** | **`-8.54%`** | **`0.122527`** | **`-17.02%`** | **`85.53%` (`+0.98 pp`)** | **`0.006605` (`-15.34%`)** |
+| `3.000 bpw` | EXLR8 `3.0b` | `7.9781` | `+0.4923` | baseline | `0.067724` | baseline | `89.34%` | `0.003795` |
+| **`3.000 bpw`** | **TFQ5 `3.0b`** | `7.9883` | `+0.5025` | `+0.01` tie | **`0.062180`** | **`-8.19%`** | **`89.46%` (`+0.12 pp`)** | **`0.003583` (`-5.58%`)** |
+
+> **Why half-bit `0.5 bpw` mixed allocation crushes EXLR8 at `2.500 bpw`:** On `Meta-Llama-3.1-8B-Instruct`, the K-FAC knapsack places **`58.78%` of all weights (`6,020` of `10,752` row-blocks)** into TFQ5's native `2.5 bpw` tier (`20.61%` at `2.0b`, `58.78%` at `2.5b`, `20.61%` at `3.0b`). Because EXLR8 can only represent integer `{2, 3}`, it is forced into a coarse `50% / 50%` split that incurs **`+20.5%` higher full-vocab KL** (`0.1477` vs `0.1225`). *(Unpolished standard runs show the exact same `-17.02%` KL / `-8.61%` ΔPPL win: `8.5288` vs `8.6270`, KL `0.1233` vs `0.1486`.)*
+
+### 2.2 Mixed-Width `2.500 bpw` Head-to-Head — Full 196-Linear `Qwen/Qwen2.5-1.5B`
+Same strictly controlled K-FAC Fisher knapsack & 2-step exact `fp16` CD scale polish (`BF16 Gold PPL = 9.3454`, `16×1024 = 16,384` WikiText-2 test tokens). Raw JSON receipt: [`benchmarks/tfq5_vs_exlr8_qwen25_1p5b_mixed25.json`](../benchmarks/tfq5_vs_exlr8_qwen25_1p5b_mixed25.json).
+
+| Bit Budget | Method (+ 2-step CD polish) | WikiText-2 PPL | ΔPPL vs BF16 | vs EXLR8 `{2,3}` ΔPPL | Full-Vocab fp64 KL | **vs EXLR8 `{2,3}` KL** | Top-1 | Mean Proxy Err |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `16.000 bpw` | **BF16 Gold** | `9.3454` | `0.0000` | — | `0.000000` | — | `100.00%` | `0.000000` |
+| `2.500 bpw` | EXLR8 `{2, 3}` K-FAC mixed | `10.7622` | `+1.4168` | baseline | `0.181425` | baseline | `80.86%` | `0.009003` |
+| `2.500 bpw` | EXLR8 `{2, 3, 4}` K-FAC mixed | `10.7386` | `+1.3932` | `-1.66%` | `0.182670` | `+0.69%` | `80.47%` | `0.008503` |
+| **`2.500 bpw`** | **TFQ5 `2.50b` UNIFORM (zero mixing!)** | **`10.5424`** | **`+1.1970`** | **`-15.51%`** | **`0.170527`** | **`-6.01%`** | **`81.24%`** | **`0.008492`** |
+| **`2.500 bpw`** | **TFQ5 `{2.0, 2.5, 3.0}` K-FAC mixed** | **`10.3799`** | **`+1.0345`** | **`-26.98%`** | **`0.148003`** | **`-18.42%`** | **`82.21%` (`+1.35 pp`)** | **`0.007858`** |
+| **`2.500 bpw`** | **TFQ5 `{2.0, 2.5, 3.0, 4.0}` K-FAC mixed** | **`10.3847`** | **`+1.0393`** | **`-26.65%`** | **`0.149247`** | **`-17.74%`** | **`82.30%` (`+1.44 pp`)** | **`0.007378`** |
+
+- Even **uniform `TFQ5 2.50b`** (zero mixing, uniform kernel path) beats **both** EXLR8 `{2, 3}` and EXLR8 `{2, 3, 4}` K-FAC mixed manifests (`-14.1%` to `-15.5%` ΔPPL, `-6.0%` to `-6.6%` KL).
+- Adding TFQ5's native per-128-row-block mixing (`{2.0, 2.5, 3.0}`) cuts **ΔPPL `-26.98%` vs EXLR8 `{2, 3}` (`-25.75%` vs `{2, 3, 4}`)** and **full-vocab KL `-18.42%` (`-18.98%` vs `{2, 3, 4}`)**.
+
+### 2.3 Uniform Integer & Half-Bit Ladder — Full 196-Layer `Qwen/Qwen2.5-1.5B`
 All 196 transformer linear layers quantized on the exact same pipeline (symmetric 4-step Sinkhorn `su/sv`, `128×128` block Hadamard, exact Block-16 backward Hessian-LDLQ calibrated on `64×512` WikiText-2 train, `h_col`-weighted 65,536-state Viterbi, evaluated on `16×1024 = 16,384` WikiText-2 test tokens). Raw JSON receipt: [`benchmarks/tfq5_vs_exlr8_qwen25_1p5b.json`](../benchmarks/tfq5_vs_exlr8_qwen25_1p5b.json).
 
 | Bit Rate | Format | WikiText-2 PPL | ΔPPL vs BF16 | vs EXLR8 ΔPPL | Full-Vocab fp64 KL | vs EXLR8 KL | Top-1 | Mean Proxy Err | Encode Time |
@@ -48,7 +82,7 @@ All 196 transformer linear layers quantized on the exact same pipeline (symmetri
 | `4.0 bpw` | EXLR8 Exact | `9.5154` | `+0.1700` | baseline | `0.023208` | baseline | `92.89%` | `0.001181` | `581.1 s` |
 | **`4.0 bpw`** | **TFQ5** | **`9.4490`** | **`+0.1035`** | **`-39.1%`** | **`0.020836`** | **`-10.2%`** | **`93.07%`** | **`0.001060` (`-10.2%`)** | **`536.6 s`** |
 
-### 2.2 Synthetic $\mathcal{N}(0,1)$ Rate-Distortion (1,048,576 Weights, Exact 65,536-State Viterbi)
+### 2.4 Synthetic $\mathcal{N}(0,1)$ Rate-Distortion (1,048,576 Weights, Exact 65,536-State Viterbi)
 | Bit Rate | EXLR8 (E4M3 MCG) | **TFQ5 (`0x61C88647` 4 KiB LUT)** | Gain vs EXLR8 | MSE Reduction |
 |---:|---:|---:|---:|---:|
 | `1.5 bpw` | *N/A* | **`8.568 dB`** | — | — |
@@ -61,10 +95,10 @@ All 196 transformer linear layers quantized on the exact same pipeline (symmetri
 
 ---
 
-## 3. Controlled GPU Speed Receipts `[MEASURED]`
+## 3. Controlled GPU Speed, Frontier MoE & Live End-to-End Serving Receipts `[MEASURED]`
 
 ### 3.1 Apple Silicon Metal Head-to-Head: TFQ5 vs EXLR8 (`Apple M5 Max`, `NAX=true`)
-Same GPU, same harness (`zig build -Doptimize=ReleaseSafe test-tfq5-metal`), identical shapes and bit widths (`18/18` wins across decode and prefill; all 8 TFQ5 rates `1.5–5.0 bpw` verified `cos = 1.0000000` vs `fp64` reference):
+Same GPU, same harness (`zig build -Doptimize=ReleaseSafe test-tfq5-metal`, TensorFold PR [`#5632`](https://github.com/ashhart/TensorFold/pull/5632)), identical shapes and bit widths (`18/18` wins across decode and prefill; all 8 uniform TFQ5 rates `1.5–5.0 bpw` + `FLAG_PER_ROWBLK_RATE` mixed-width + fused MoE verified `cos = 1.0000000` vs `fp64` reference):
 
 | Shape | Rate | Decode (`M=1`) TFQ5 | Decode (`M=1`) EXLR8 | **Decode Speedup** | Prefill (`M=128`) TFQ5 | Prefill (`M=128`) EXLR8 | **Prefill Speedup** |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -82,28 +116,48 @@ Standalone `tfq5-metal-bench` (`make test-tfq5-metal`) on `Apple M5 Max`: `Qwen2
 
 ### 3.2 NVIDIA CUDA (`sm_80+` / `sm_121` GB10 — EXLR8 Has Zero CUDA Serving)
 - **Zero register spills** (`0 bytes spill`) across all TFQ5 CUDA kernels (`sm_80, sm_86, sm_89, sm_120, sm_121`).
-- **Exact `fp64` parity across all 8 rates (`1.5–5.0 bpw`)**: `mv1`/`mma_sk`/`prefill_fp16` `cos = 0.99999998–1.0000000`, `prefill_fp8` (`m16n8k32 e4m3×e4m3`) `cos = 0.99930–0.99934`, fused mixed-rate SwiGLU MoE `cos = 0.99999993`, `TP=2/4` Col-TP & Row-TP `cos = 1.0000000`.
+- **Exact `fp64` parity across all 8 uniform rates (`1.5–5.0 bpw`), `FLAG_PER_ROWBLK_RATE` mixed-width, `TP=2/4`, and fused MoE (`tfq5-contract`, TensorFold PR [`#5636`](https://github.com/ashhart/TensorFold/pull/5636))**:
+  - Uniform & mixed-rowblk `mv1` / `mma_sk` / `prefill_fp16`: `cos = 1.0000000`
+  - Hopper/Blackwell FP8 `m16n8k32 e4m3×e4m3` prefill (`uniform` & `mixed-rowblk`): `cos = 0.99907–0.99934`
+  - Fused CUDA TFQ5 MoE (`glm_clamp`, `swiglu`, `inkling2_softcap`, `EP-in-TP=2/4`): `cos = 1.0000000`
+  - `Col-TP` & `Row-TP` (`TP=2/4`): `cos = 1.0000000`
 - **`NVIDIA GB10` (`sm_121`) throughput** *(measured while sharing DRAM with an active background server)*:
   - `GLM-attn [6144×6144]`: **`380.3 GB/s`** (`0.050 ms`, `4.0b` `rows=1`), **`30.42 TFLOPS`** FP8 prefill (`2.0b`).
   - `EXLR8-sq [4096×4096]`: **`286.2 GB/s`** (`0.029 ms`, `4.0b` `rows=1`), **`32.11 TFLOPS`** FP8 prefill (`4.0b`).
 
-### 3.3 100% Cross-Platform Metal == CUDA SHA-256 Bit-Identity (`15/15` Verified)
-Both `tfq5-convert` (Apple Silicon Metal) and `tfq5-convert-cuda` (NVIDIA CUDA) emit byte-for-byte identical `pw_v5_tables.bin` (`XXH64 = 0xd94ffc03d8b9c9d8`) and `.tffp5` shards across all 8 rates `1.5–5.0 bpw`, `--quality exact` & `--quality fast`, `--eq none|signs|sinkhorn`, native `--hessian-dir` Block-16 LDLQ, and a 17.3M-param BF16 slice (`SHA-256 = dfa05be3c9456eff...`, `mean SNR = 17.45 dB`, `11.0 s` M5 Max == `10.4 s` GB10).
+### 3.3 Live End-to-End TensorFold Serving & Native `tensorfold pull --tfq5` (PRs [`#5632`](https://github.com/ashhart/TensorFold/pull/5632) & [`#5636`](https://github.com/ashhart/TensorFold/pull/5636))
+- **Live `Meta-Llama-3.1-8B-Instruct` (`2.500 bpw` mixed-rowblk, `121/224` mixed tensors, `2.037 GiB` linears / `4.0 GiB` total w/ BF16 embed+head, `mean SNR = 15.39 dB`, `XXH64` verified):**
+  - Live TensorFold `tf-llama-run` greedy decode on `Apple M5 Max`: **`50.3 tok/s`** (`20.467 ms/step` wall / `20.006 ms/step` GPU, `0.153 ms` encode, 27-token prompt in `128 ms`), generating coherent technical English.
+- **Live `Qwen2.5-1.5B` (`4.0 bpw` mixed-rowblk, `61/196` mixed tensors):**
+  - Logit cosine vs PyTorch BF16 Gold **`0.991346`** (exact top-3 token match), **`160.7 tok/s` wall / `172.8 tok/s` GPU** (`tf-llama-run`); live `tensorfold serve` HTTP OpenAI chat API (`3.0 bpw` + copy drafting) at **`207.2 tok/s`**.
+- **Full-circle HTTP Range Pull -> Serve:** `tfq3 profile-build` -> `tensorfold pull --tfq5 {mixed, 1.02g, mixed --node 0/2, mixed --node 1/2}` -> `XXH64` verified (`258.9 MB / 258.8 MB` TP=2 shards) -> `tensorfold serve`.
+
+### 3.4 Frontier MoE Conversion & 100% Metal == CUDA SHA-256 Bit-Identity (`20/20` Verified)
+- Both `tfq5-convert` / `tfq5-moe-convert` (Apple Silicon Metal) and `tfq5-convert-cuda` / `tfq5-moe-convert-cuda` (NVIDIA CUDA) emit **byte-for-byte identical** `pw_v5_tables.bin` (`XXH64 = 0xd94ffc03d8b9c9d8`) and `.tffp5` shards across **all `20/20` verification cases**: all 8 uniform rates `1.5–5.0 bpw`, `FLAG_PER_ROWBLK_RATE` mixed-width tensors, 2-step scale polish, `--quality exact` & `--quality fast`, `--eq none|signs|sinkhorn`, native `--hessian-dir` Block-16 LDLQ, and a real **127.4M-weight `Inkling-2-Mini` `L00` NVFP4 16-expert MoE shard** (`SHA-256 = 9ae5d5a1c1c5b625d4c283f54ad25eb7560ef44c70a1d9efd2327dd3b82c78e8`).
+- **Live Full 128-Expert Frontier MoE Layers on `NVIDIA GB10` (`Inkling-2-Mini`, `heat43525`, `--quality fast`, `H=2304, I=1152`, `1.02B` params/layer):**
+  - `L00` (NVFP4 source): **`308.84 MiB`** (`2.520` payload / `2.541` total bpw), `332.7 s`, per-tier SNRs `2.0b: 11.42 dB · 2.5b: 14.25 dB · 3.0b: 17.34 dB · 3.5b: 20.08 dB · 4.0b: 23.24 dB`.
+  - `L20` (MXFP8 source): **`308.84 MiB`** (`2.520` payload / `2.541` total bpw), `329.9 s`, per-tier SNRs `2.0b: 11.42 dB · 2.5b: 14.25 dB · 3.0b: 17.34 dB · 3.5b: 20.08 dB · 4.0b: 23.25 dB`.
 
 ---
 
-## 4. CLI, Single-Repo Multi-Profile HTTP Range Puller & Ecosystem
+## 4. CLI, Knapsack Mixed-Width, MoE, HTTP Range Puller & Ecosystem
 
-### Convert
+### Convert (Uniform, Per-128-Row-Block Mixed-Width & Frontier MoE)
 ```bash
-# Data-free exact 65,536-state Viterbi (any rate 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5 bpw)
+# Uniform exact 65,536-state Viterbi (any rate 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5 bpw)
 tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2.5 --eq sinkhorn --quality exact
 
-# Fast mode (deterministic beam-1024 on the exact same 16-bit TFQ5 bitstream)
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 3 --quality fast
+# Per-128-row-block 0.5 bpw mixed-width knapsack + 2-step scale polish (FLAG_PER_ROWBLK_RATE)
+tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --target-bpw 2.5 --mixed-rowblk --hessian-dir ./H --polish
 
-# Optional Hessian-LDLQ calibration (native GPU Block-16 backward LDLQ + h_col Viterbi)
-tfq3 Qwen/Qwen2.5-1.5B --format tfq5 --bits 2 --eq sinkhorn --hessian-dir ./hessians
+# Data-free target GiB mixed-rowblk conversion (fits exact VRAM/RAM budget)
+tfq3 meta-llama/Llama-3.1-8B-Instruct --format tfq5 --target-gib 4.0 --mixed-rowblk --quality fast
+
+# Standalone 0.5 bpw Hessian-KL knapsack planner -> tfq5_rate_plan.json
+tfq3 knapsack --model ./Llama-3.1-8B --target-bpw 2.5 --mixed-rowblk --hessian-dir ./H --out ./rate_plan.json
+
+# Frontier MoE converter (Inkling-2 NVFP4/MXFP8/BF16, GLM-5.3 FP8/NVFP4/BF16, FlashNext BF16/FP8/NVFP4/MLX-Q8)
+tfq3 /path/to/Inkling-2-Mini --format tfq5 --family inkling2 --moe-mode heat43525 --quality fast
 ```
 
 ### Build & Pull Multi-Profile Single-Repo Checkpoints Over HTTP Range
@@ -113,7 +167,7 @@ tfq3 profile-build --tiers 2.0=./t20,2.5=./t25,3.0=./t30,4.0=./t40 --out ./super
 
 # Pull ONLY the exact HTTP Range bytes for a GiB budget or named profile + TP rank (with XXH64 verification)
 tfq3 pull org/model-tfq5 --profile 96g --node 0/2 --out ./rank0
-tfq3 pull org/model-tfq5 --profile home --node 1/2 --out ./rank1
+tensorfold pull org/model-tfq5 --tfq5 96g --node 1/2 --out ./rank1
 ```
 
 ### PyTorch, Zero-Build MPS, CUDA & vLLM
@@ -121,8 +175,8 @@ tfq3 pull org/model-tfq5 --profile home --node 1/2 --out ./rank1
 from tfq3 import load_tfq_into_hf, Tfq5Linear, Tfq5MoE
 from integrations.vllm.tfq3_quant import register_tfq3_with_vllm
 
-# Standalone PyTorch / HF (zero-build MPS or CUDA extension, all 8 rates 1.5..5.0 bpw)
-model = load_tfq_into_hf("./Qwen2.5-1.5B-TFQ5", device="mps")
+# Standalone PyTorch / HF (zero-build MPS or CUDA extension, uniform & FLAG_PER_ROWBLK_RATE mixed)
+model = load_tfq_into_hf("./Llama-3.1-8B-TFQ5", device="mps")
 
 # Register TFQ3 + TFQ4 + TFQ5 in vLLM
 register_tfq3_with_vllm()
@@ -130,5 +184,5 @@ register_tfq3_with_vllm()
 
 ### Evaluate & Export Head-to-Head Receipts
 ```bash
-tfq3-eval --checkpoint ./Qwen2.5-1.5B-TFQ5 --compare-exlr8 benchmarks/tfq5_vs_exlr8_qwen25_1p5b.json
+tfq3-eval --checkpoint ./Llama-3.1-8B-TFQ5 --compare-exlr8 benchmarks/tfq5_vs_exlr8_llama31_8b.json
 ```

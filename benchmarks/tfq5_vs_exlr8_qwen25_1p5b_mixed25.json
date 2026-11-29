@@ -1,0 +1,549 @@
+{
+  "model": "Qwen/Qwen2.5-1.5B",
+  "hardware": "Apple M5 Max (40-core Metal GPU, exact 65536-state Viterbi)",
+  "protocol": {
+    "calibration": "WikiText-2 train (64x512 = 32768 tokens for exact fp64 Hessians; 32x512 = 16384 tokens for calibration-only K-FAC output gradient variance g_r)",
+    "evaluation": "WikiText-2 test (16x1024 = 16384 tokens, exact fp64 full-vocab KL & Top-1 vs BF16 Gold)",
+    "equilibration": "4-step Sinkhorn su/sv (exact fp16) + 128x128 block Sylvester Hadamard",
+    "ldlq": "Exact damped Block-16 backward LDLQ + h_col-weighted exact 65536-state Viterbi (shared Cholesky L across EXLR8 & TFQ5)",
+    "polish": "2-step alternating coordinate-descent scale polish over fp16 (S_blk, sv, su) \u2014 zero extra bits, applied identically to EXLR8 and TFQ5",
+    "knapsack": "Calibration-only K-FAC second-order Fisher loss (0.5 * sum_{r in b} g_r * dW_r H dW_r^T) lower-convex-hull marginal-utility knapsack at per-128-row-block granularity (zero hand-tuned weights, identical solver & 2.500 bpw budget for EXLR8 and TFQ5)",
+    "active_layers": 28,
+    "total_layers": 28
+  },
+  "bf16_ppl": 9.345441716533115,
+  "runs": [
+    {
+      "id": "exlr8_k2_std",
+      "label": "EXLR8 2.0b (standard)",
+      "family": "EXLR8",
+      "bpw": 2.0,
+      "polished": false,
+      "ppl": 12.688734354600022,
+      "delta_ppl": 3.3432926380669077,
+      "kl": 0.36962897740055667,
+      "top1": 0.729044477028348,
+      "mean_proxy_err": 0.018291604280003246,
+      "eval_time_s": 6.67,
+      "encode_time_s": 301.3
+    },
+    {
+      "id": "exlr8_k2_pol",
+      "label": "EXLR8 2.0b (+ 2-step CD polish)",
+      "family": "EXLR8",
+      "bpw": 2.0,
+      "polished": true,
+      "ppl": 12.711577805134779,
+      "delta_ppl": 3.366136088601664,
+      "kl": 0.3728396402260242,
+      "top1": 0.730510752688172,
+      "mean_proxy_err": 0.018177585982505903,
+      "eval_time_s": 5.09,
+      "encode_time_s": 301.3
+    },
+    {
+      "id": "exlr8_k3_std",
+      "label": "EXLR8 3.0b (standard)",
+      "family": "EXLR8",
+      "bpw": 3.0,
+      "polished": false,
+      "ppl": 9.968981138391323,
+      "delta_ppl": 0.623539421858208,
+      "kl": 0.08635173254870858,
+      "top1": 0.8663856304985337,
+      "mean_proxy_err": 0.0044889814007494895,
+      "eval_time_s": 4.66,
+      "encode_time_s": 207.2
+    },
+    {
+      "id": "exlr8_k3_pol",
+      "label": "EXLR8 3.0b (+ 2-step CD polish)",
+      "family": "EXLR8",
+      "bpw": 3.0,
+      "polished": true,
+      "ppl": 9.961163393098523,
+      "delta_ppl": 0.6157216765654088,
+      "kl": 0.08619514794004209,
+      "top1": 0.8663856304985337,
+      "mean_proxy_err": 0.004469999444138721,
+      "eval_time_s": 6.62,
+      "encode_time_s": 207.2
+    },
+    {
+      "id": "exlr8_k4_std",
+      "label": "EXLR8 4.0b (standard)",
+      "family": "EXLR8",
+      "bpw": 4.0,
+      "polished": false,
+      "ppl": 9.465511144782774,
+      "delta_ppl": 0.12006942824965883,
+      "kl": 0.02354187650877972,
+      "top1": 0.9240591397849462,
+      "mean_proxy_err": 0.0011807227527145926,
+      "eval_time_s": 4.55,
+      "encode_time_s": 214.1
+    },
+    {
+      "id": "exlr8_k4_pol",
+      "label": "EXLR8 4.0b (+ 2-step CD polish)",
+      "family": "EXLR8",
+      "bpw": 4.0,
+      "polished": true,
+      "ppl": 9.462722374606189,
+      "delta_ppl": 0.1172806580730743,
+      "kl": 0.02352112699135015,
+      "top1": 0.9226539589442815,
+      "mean_proxy_err": 0.0011763314449161864,
+      "eval_time_s": 4.86,
+      "encode_time_s": 214.1
+    },
+    {
+      "id": "tfq5_k2_std",
+      "label": "TFQ5 2.0b (standard)",
+      "family": "TFQ5",
+      "bpw": 2.0,
+      "polished": false,
+      "ppl": 12.341127023772176,
+      "delta_ppl": 2.995685307239061,
+      "kl": 0.35299866072769737,
+      "top1": 0.7334433040078201,
+      "mean_proxy_err": 0.017124062248345878,
+      "eval_time_s": 4.74,
+      "encode_time_s": 241.0
+    },
+    {
+      "id": "tfq5_k2_pol",
+      "label": "TFQ5 2.0b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 2.0,
+      "polished": true,
+      "ppl": 12.366584803654874,
+      "delta_ppl": 3.021143087121759,
+      "kl": 0.3552398006879849,
+      "top1": 0.7320992179863147,
+      "mean_proxy_err": 0.017020286988841987,
+      "eval_time_s": 4.94,
+      "encode_time_s": 241.0
+    },
+    {
+      "id": "tfq5_k25_std",
+      "label": "TFQ5 2.5b (standard)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 10.56337541500464,
+      "delta_ppl": 1.2179336984715246,
+      "kl": 0.1715058525757968,
+      "top1": 0.812866568914956,
+      "mean_proxy_err": 0.008533100800938038,
+      "eval_time_s": 4.7,
+      "encode_time_s": 246.4
+    },
+    {
+      "id": "tfq5_k25_pol",
+      "label": "TFQ5 2.5b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 10.54242782623149,
+      "delta_ppl": 1.1969861096983756,
+      "kl": 0.17052698647133469,
+      "top1": 0.8123778103616813,
+      "mean_proxy_err": 0.008491802480307342,
+      "eval_time_s": 4.69,
+      "encode_time_s": 246.4
+    },
+    {
+      "id": "tfq5_k3_std",
+      "label": "TFQ5 3.0b (standard)",
+      "family": "TFQ5",
+      "bpw": 3.0,
+      "polished": false,
+      "ppl": 9.893681141371495,
+      "delta_ppl": 0.5482394248383802,
+      "kl": 0.08012245296539122,
+      "top1": 0.8718230694037146,
+      "mean_proxy_err": 0.004237985478564427,
+      "eval_time_s": 5.01,
+      "encode_time_s": 246.0
+    },
+    {
+      "id": "tfq5_k3_pol",
+      "label": "TFQ5 3.0b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 3.0,
+      "polished": true,
+      "ppl": 9.900352097753712,
+      "delta_ppl": 0.5549103812205978,
+      "kl": 0.07960631617211003,
+      "top1": 0.8706011730205279,
+      "mean_proxy_err": 0.0042202093077547695,
+      "eval_time_s": 5.16,
+      "encode_time_s": 246.0
+    },
+    {
+      "id": "tfq5_k4_std",
+      "label": "TFQ5 4.0b (standard)",
+      "family": "TFQ5",
+      "bpw": 4.0,
+      "polished": false,
+      "ppl": 9.480828222357886,
+      "delta_ppl": 0.13538650582477096,
+      "kl": 0.02148403703186802,
+      "top1": 0.9284579667644184,
+      "mean_proxy_err": 0.0010598197915861508,
+      "eval_time_s": 5.32,
+      "encode_time_s": 250.7
+    },
+    {
+      "id": "tfq5_k4_pol",
+      "label": "TFQ5 4.0b (+ 2-step CD polish)",
+      "family": "TFQ5",
+      "bpw": 4.0,
+      "polished": true,
+      "ppl": 9.472131625188078,
+      "delta_ppl": 0.12668990865496355,
+      "kl": 0.02135909479957488,
+      "top1": 0.9289467253176931,
+      "mean_proxy_err": 0.0010559622713403524,
+      "eval_time_s": 5.11,
+      "encode_time_s": 250.7
+    },
+    {
+      "id": "exlr8_mixed_2_3_std",
+      "label": "EXLR8 {2,3} mixed (standard)",
+      "family": "EXLR8",
+      "bpw": 2.4999,
+      "polished": false,
+      "ppl": 10.780599811155374,
+      "delta_ppl": 1.4351580946222597,
+      "kl": 0.1823969037925554,
+      "top1": 0.8066959921798631,
+      "mean_proxy_err": 0.009039708387267151,
+      "eval_time_s": 4.74,
+      "allowed_rates": [
+        2.0,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.499875,
+        "total_kfac_cal_loss": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.5001,
+          "3.0": 0.4999
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2429,
+          "3.0": 2611
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4435,
+          "gate_proj": 2.3689,
+          "k_proj": 3.0,
+          "o_proj": 2.881,
+          "q_proj": 2.2589,
+          "up_proj": 2.6347,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "exlr8_mixed_2_3_pol",
+      "label": "EXLR8 {2,3} mixed (+ 2-step CD)",
+      "family": "EXLR8",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 10.76220175428512,
+      "delta_ppl": 1.416760037752006,
+      "kl": 0.1814245558242872,
+      "top1": 0.8085899315738025,
+      "mean_proxy_err": 0.009003140914427029,
+      "eval_time_s": 4.63,
+      "allowed_rates": [
+        2.0,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss": 1e-06,
+        "rate_param_frac": {
+          "2.0": 0.5,
+          "3.0": 0.5
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2433,
+          "3.0": 2607
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4464,
+          "gate_proj": 2.3673,
+          "k_proj": 3.0,
+          "o_proj": 2.875,
+          "q_proj": 2.2589,
+          "up_proj": 2.6347,
+          "v_proj": 3.0
+        }
+      }
+    },
+    {
+      "id": "exlr8_mixed_2_3_4_std",
+      "label": "EXLR8 {2,3,4} mixed (standard)",
+      "family": "EXLR8",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 10.739019455419418,
+      "delta_ppl": 1.3935777388863038,
+      "kl": 0.18276619770129082,
+      "top1": 0.8050464320625611,
+      "mean_proxy_err": 0.00853595187418749,
+      "eval_time_s": 4.68,
+      "allowed_rates": [
+        2.0,
+        3.0,
+        4.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.5294,
+          "3.0": 0.4412,
+          "4.0": 0.0294
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2600,
+          "3.0": 2302,
+          "4.0": 138
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4643,
+          "gate_proj": 2.3418,
+          "k_proj": 3.8393,
+          "o_proj": 2.8869,
+          "q_proj": 2.2381,
+          "up_proj": 2.5923,
+          "v_proj": 3.9643
+        }
+      }
+    },
+    {
+      "id": "exlr8_mixed_2_3_4_pol",
+      "label": "EXLR8 {2,3,4} mixed (+ 2-step CD)",
+      "family": "EXLR8",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 10.738622102095293,
+      "delta_ppl": 1.3931803855621787,
+      "kl": 0.18267048263605867,
+      "top1": 0.8047409579667644,
+      "mean_proxy_err": 0.008503430165788183,
+      "eval_time_s": 4.69,
+      "allowed_rates": [
+        2.0,
+        3.0,
+        4.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.5,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.5293,
+          "3.0": 0.4415,
+          "4.0": 0.0293
+        },
+        "rate_rowblk_counts": {
+          "2.0": 2599,
+          "3.0": 2304,
+          "4.0": 137
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4643,
+          "gate_proj": 2.3413,
+          "k_proj": 3.8214,
+          "o_proj": 2.8869,
+          "q_proj": 2.2381,
+          "up_proj": 2.5934,
+          "v_proj": 3.9643
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_std",
+      "label": "TFQ5 {2,2.5,3} mixed (standard)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 10.38062067930905,
+      "delta_ppl": 1.0351789627759356,
+      "kl": 0.14816590743724573,
+      "top1": 0.8205645161290323,
+      "mean_proxy_err": 0.007881079628322489,
+      "eval_time_s": 4.56,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.499962,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.2683,
+          "2.5": 0.4636,
+          "3.0": 0.2682
+        },
+        "rate_rowblk_counts": {
+          "2.0": 1314,
+          "2.5": 2282,
+          "3.0": 1444
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4598,
+          "gate_proj": 2.3834,
+          "k_proj": 3.0,
+          "o_proj": 2.8125,
+          "q_proj": 2.2738,
+          "up_proj": 2.6135,
+          "v_proj": 2.9911
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_pol",
+      "label": "TFQ5 {2,2.5,3} mixed (+ 2-step CD)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 10.37993591702381,
+      "delta_ppl": 1.0344942004906947,
+      "kl": 0.1480034725424911,
+      "top1": 0.8220918866080157,
+      "mean_proxy_err": 0.007858375997404103,
+      "eval_time_s": 17.16,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.49995,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.2687,
+          "2.5": 0.4627,
+          "3.0": 0.2686
+        },
+        "rate_rowblk_counts": {
+          "2.0": 1317,
+          "2.5": 2281,
+          "3.0": 1442
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4613,
+          "gate_proj": 2.3827,
+          "k_proj": 3.0,
+          "o_proj": 2.8095,
+          "q_proj": 2.2693,
+          "up_proj": 2.614,
+          "v_proj": 2.9911
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_4_std",
+      "label": "TFQ5 {2,2.5,3,4} mixed (standard)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": false,
+      "ppl": 10.403521265648529,
+      "delta_ppl": 1.0580795491154138,
+      "kl": 0.1497148490560569,
+      "top1": 0.8226417399804496,
+      "mean_proxy_err": 0.007402356206782491,
+      "eval_time_s": 16.94,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0,
+        4.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.499962,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.3054,
+          "2.5": 0.4484,
+          "3.0": 0.2166,
+          "4.0": 0.0296
+        },
+        "rate_rowblk_counts": {
+          "2.0": 1489,
+          "2.5": 2210,
+          "3.0": 1202,
+          "4.0": 139
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4598,
+          "gate_proj": 2.3597,
+          "k_proj": 3.8393,
+          "o_proj": 2.8348,
+          "q_proj": 2.2515,
+          "up_proj": 2.5857,
+          "v_proj": 3.9554
+        }
+      }
+    },
+    {
+      "id": "tfq5_mixed_2_2p5_3_4_pol",
+      "label": "TFQ5 {2,2.5,3,4} mixed (+ 2-step CD)",
+      "family": "TFQ5",
+      "bpw": 2.5,
+      "polished": true,
+      "ppl": 10.384695736393011,
+      "delta_ppl": 1.0392540198598965,
+      "kl": 0.1492467070491961,
+      "top1": 0.8230083088954057,
+      "mean_proxy_err": 0.0073784154373502785,
+      "eval_time_s": 17.0,
+      "allowed_rates": [
+        2.0,
+        2.5,
+        3.0,
+        4.0
+      ],
+      "mixed_alloc": {
+        "target_bpw": 2.5,
+        "actual_avg_bpw": 2.49995,
+        "total_kfac_cal_loss": 0.0,
+        "rate_param_frac": {
+          "2.0": 0.3061,
+          "2.5": 0.4469,
+          "3.0": 0.2174,
+          "4.0": 0.0296
+        },
+        "rate_rowblk_counts": {
+          "2.0": 1494,
+          "2.5": 2205,
+          "3.0": 1202,
+          "4.0": 139
+        },
+        "per_proj_avg_bpw": {
+          "down_proj": 2.4613,
+          "gate_proj": 2.3592,
+          "k_proj": 3.8393,
+          "o_proj": 2.8348,
+          "q_proj": 2.2515,
+          "up_proj": 2.5847,
+          "v_proj": 3.9554
+        }
+      }
+    }
+  ]
+}

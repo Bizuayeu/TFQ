@@ -49,9 +49,9 @@ GOLDEN_CROSS_PLATFORM_SHA256: Dict[str, str] = {
     "exact_5_signs": "91c34c7687509d17ff5043fa9b5c09f7f95b7ddd7bb4187a05a1c7afe37bd52e",
     "full_exact_3_none": "5a2b2bfe73d6238a63f782ce333ddc55975e40234dc73aadfda25dcfd335b427",
     "full_exact_3_signs": "53b4a4d84825b69d9619d882242a15a3b3d7fd040de9fa923b95e744deb78ec7",
-    "full_exact_3_sinkhorn": "4533c4e63fa6b46e1995aa4e3352ece9f923075599547db6d0ccf576dd97c3ed",
+    "full_exact_3_sinkhorn": "ea645e179d51c2f258148433b1be5078cf5d40251c6e52998f9abfac22c2ba50",
     "full_fast_3_signs": "64208b29a744ec11fc7156e82cf9a338ec181dd87ec52ff78aeb6ffd5c026a6f",
-    "hessian_2b_ldlq": "5fe53d5eef49c7281a7267cb2067caff3684adfa1dc225b31cd5094c314dd8b2",
+    "hessian_2b_ldlq": "5c2636c2721733ac9760df83538809b58c52ced8f8b5c0bb5f9f887fb38afc97",
     "pw_v5_tables": "b1c5079b768b8ecfad7f8ee6c1fb5d23d16b719c4ea7fff176de285b2b849a3a",
 }
 

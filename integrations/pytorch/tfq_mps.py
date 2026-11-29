@@ -677,10 +677,23 @@ def tfq5_dequantize(
 
     W_pad = torch.empty((pad_r, pad_c), dtype=torch.float32, device=device)
 
-    if isinstance(rate_x2, (list, tuple, torch.Tensor)):
-        rates = [int(r) for r in (rate_x2.tolist() if isinstance(rate_x2, torch.Tensor) else rate_x2)]
+    if isinstance(rate_x2, (list, tuple, np.ndarray, torch.Tensor)):
+        rates = [
+            int(r)
+            for r in (
+                rate_x2.tolist()
+                if isinstance(rate_x2, (torch.Tensor, np.ndarray))
+                else rate_x2
+            )
+        ]
         if len(rates) != nbr:
             raise ValueError(f"Per-rowblk rate_x2 length {len(rates)} != pad_r/128 ({nbr})")
+        need_words = sum(nbc * 256 * r for r in rates)
+        for r in rates:
+            if r not in TFQ5_VALID_RATES_X2:
+                raise ValueError(f"Invalid per-rowblk TFQ5 rate_x2={r}, expected one of {TFQ5_VALID_RATES_X2}")
+        if words_flat.numel() < need_words:
+            raise ValueError(f"words_i32 too small for mixed-rowblk TFQ5: {words_flat.numel()} < {need_words}")
         w_cur = 0
         for br, r_x2 in enumerate(rates):
             bw = nbc * 256 * r_x2
@@ -798,10 +811,23 @@ def tfq5_linear(
     y_rot = torch.empty((rows, pad_r), dtype=torch.float32, device=device)
 
     # 2. Chunked trellis decode + GEMM in rotated space (zero full-matrix H_128 expansion)
-    if isinstance(rate_x2, (list, tuple, torch.Tensor)):
-        rates = [int(r) for r in (rate_x2.tolist() if isinstance(rate_x2, torch.Tensor) else rate_x2)]
+    if isinstance(rate_x2, (list, tuple, np.ndarray, torch.Tensor)):
+        rates = [
+            int(r)
+            for r in (
+                rate_x2.tolist()
+                if isinstance(rate_x2, (torch.Tensor, np.ndarray))
+                else rate_x2
+            )
+        ]
         if len(rates) != nbr:
             raise ValueError(f"Per-rowblk rate_x2 length {len(rates)} != pad_r/128 ({nbr})")
+        need_words = sum(nbc * 256 * r for r in rates)
+        for r in rates:
+            if r not in TFQ5_VALID_RATES_X2:
+                raise ValueError(f"Invalid per-rowblk TFQ5 rate_x2={r}, expected one of {TFQ5_VALID_RATES_X2}")
+        if words_flat.numel() < need_words:
+            raise ValueError(f"words_i32 too small for mixed-rowblk TFQ5: {words_flat.numel()} < {need_words}")
         w_cur = 0
         for br, r_x2 in enumerate(rates):
             bw = nbc * 256 * r_x2

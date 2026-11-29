@@ -659,7 +659,31 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
     uint64_t params_total = 0;
     uint64_t rate_cnt[11] = {};
     double rate_snr[11] = {};
+    uint64_t mixed_cnt = 0;
+    double mixed_snr = 0.0;
     uint64_t total_susv_used = 0;
+    uint64_t max_susv_end_byte = h.off_su_sv;
+    uint64_t min_block_meta_off = h.off_weights;
+
+    // First pass over su/sv ranges so block_meta overlap check is exact regardless of tensor order.
+    for (const auto& m : metas) {
+        if ((m.flags & tfq5::FLAG_HAS_SU) != 0u) {
+            if (m.su_off == tfq5::NO_VEC || !check_range((uint64_t)m.su_off, m.C, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 su vector\n", path.c_str());
+                return false;
+            }
+            max_susv_end_byte = std::max<uint64_t>(max_susv_end_byte, h.off_su_sv + ((uint64_t)m.su_off + (uint64_t)m.C) * (uint64_t)2);
+        }
+        if ((m.flags & tfq5::FLAG_HAS_SV) != 0u) {
+            if (m.sv_off == tfq5::NO_VEC || !check_range((uint64_t)m.sv_off, m.R, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 sv vector\n", path.c_str());
+                return false;
+            }
+            max_susv_end_byte = std::max<uint64_t>(max_susv_end_byte, h.off_su_sv + ((uint64_t)m.sv_off + (uint64_t)m.R) * (uint64_t)2);
+        }
+    }
 
     for (const auto& m : metas) {
         std::string tname;
@@ -684,11 +708,21 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
             fprintf(stderr, "FAIL %s: invalid TFP5 tensor dims %s [%u,%u]\n", path.c_str(), tname.c_str(), m.R, m.C);
             return false;
         }
+        const uint32_t nbr = m.R / 128u;
+        const uint32_t nbc = m.C / 128u;
         const bool per_rowblk = (m.flags & tfq5::FLAG_PER_ROWBLK_RATE) != 0u;
+        double tensor_avg_bpw = m.rate_x2 * 0.5;
+        uint32_t rb_min_r2 = m.rate_x2, rb_max_r2 = m.rate_x2;
         if (!per_rowblk) {
             if (!tfq5::valid_rate_x2(m.rate_x2)) {
                 fclose(f);
                 fprintf(stderr, "FAIL %s: invalid TFP5 rate_x2=%u on %s\n", path.c_str(), m.rate_x2, tname.c_str());
+                return false;
+            }
+            if (m.block_meta_off != 0ull) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: uniform TFP5 tensor %s has non-zero block_meta_off=%llu\n",
+                        path.c_str(), tname.c_str(), (unsigned long long)m.block_meta_off);
                 return false;
             }
             uint64_t exp_w = tfq5::tensor_u32_words(m.R, m.C, m.rate_x2);
@@ -698,30 +732,55 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
                         path.c_str(), tname.c_str(), (unsigned long long)m.word_count, (unsigned long long)exp_w);
                 return false;
             }
+        } else {
+            if (m.rate_x2 != 0u) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: mixed-rowblk TFP5 tensor %s must have rate_x2==0 (got %u)\n",
+                        path.c_str(), tname.c_str(), m.rate_x2);
+                return false;
+            }
+            const uint64_t bm_bytes = tfq5::rowblk_meta_bytes(nbr);
+            if (m.block_meta_off == 0ull || (m.block_meta_off & 7ull) != 0ull ||
+                m.block_meta_off < max_susv_end_byte ||
+                !check_range(m.block_meta_off, bm_bytes, h.off_weights)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: invalid TFP5 block_meta_off=%llu (bytes=%llu, su_sv_end=%llu, off_weights=%llu) on %s\n",
+                        path.c_str(), (unsigned long long)m.block_meta_off, (unsigned long long)bm_bytes,
+                        (unsigned long long)max_susv_end_byte, (unsigned long long)h.off_weights, tname.c_str());
+                return false;
+            }
+            min_block_meta_off = std::min(min_block_meta_off, m.block_meta_off);
+            std::vector<uint8_t> bm_buf((size_t)bm_bytes);
+            if (fseeko(f, static_cast<off_t>(m.block_meta_off), SEEK_SET) != 0 ||
+                fread(bm_buf.data(), 1, bm_buf.size(), f) != bm_buf.size()) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: short read on TFP5 block_meta for %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            std::vector<uint8_t> rb_rates(nbr);
+            if (!tfq5::validate_rowblk_meta(bm_buf.data(), bm_buf.size(), nbr, nbc, m.word_count, rb_rates.data(), nullptr)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: corrupt or invalid TFP5 rowblk_meta on %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            uint64_t rsum = 0ull;
+            rb_min_r2 = 10u; rb_max_r2 = 3u;
+            for (uint32_t br = 0u; br < nbr; ++br) {
+                rsum += rb_rates[br];
+                rb_min_r2 = std::min<uint32_t>(rb_min_r2, rb_rates[br]);
+                rb_max_r2 = std::max<uint32_t>(rb_max_r2, rb_rates[br]);
+            }
+            tensor_avg_bpw = (double)rsum / (2.0 * (double)nbr);
         }
-        uint64_t exp_sc = (uint64_t)(m.R / 128u) * (m.C / 128u);
+        uint64_t exp_sc = (uint64_t)nbr * (uint64_t)nbc;
         if (!check_range(m.word_off, m.word_count, h.total_weight_words) ||
             !check_range((uint64_t)m.sc_off, exp_sc, h.total_scale_halfs)) {
             fclose(f);
             fprintf(stderr, "FAIL %s: out-of-bounds TFP5 tensor %s\n", path.c_str(), tname.c_str());
             return false;
         }
-        if ((m.flags & tfq5::FLAG_HAS_SU) != 0u) {
-            if (m.su_off == tfq5::NO_VEC || !check_range((uint64_t)m.su_off, m.C, susv_cap_halfs)) {
-                fclose(f);
-                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 su vector on %s\n", path.c_str(), tname.c_str());
-                return false;
-            }
-            total_susv_used += m.C;
-        }
-        if ((m.flags & tfq5::FLAG_HAS_SV) != 0u) {
-            if (m.sv_off == tfq5::NO_VEC || !check_range((uint64_t)m.sv_off, m.R, susv_cap_halfs)) {
-                fclose(f);
-                fprintf(stderr, "FAIL %s: out-of-bounds TFP5 sv vector on %s\n", path.c_str(), tname.c_str());
-                return false;
-            }
-            total_susv_used += m.R;
-        }
+        if ((m.flags & tfq5::FLAG_HAS_SU) != 0u) total_susv_used += m.C;
+        if ((m.flags & tfq5::FLAG_HAS_SV) != 0u) total_susv_used += m.R;
         uint64_t got_xxh = 0ULL;
         uint64_t slice_off = 0ULL, slice_len = 0ULL;
         if (!checked_bytes(m.word_off, 4ULL, slice_off) ||
@@ -739,7 +798,10 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
         }
 
         params_total += (uint64_t)m.R * m.C;
-        if (m.rate_x2 <= 10u) {
+        if (per_rowblk) {
+            mixed_cnt++;
+            mixed_snr += m.snr_db;
+        } else if (m.rate_x2 <= 10u) {
             rate_cnt[m.rate_x2]++;
             rate_snr[m.rate_x2] += m.snr_db;
         }
@@ -747,17 +809,24 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
             uint32_t orig_r = m.orig_R ? m.orig_R : m.R;
             uint32_t orig_c = m.orig_C ? m.orig_C : m.C;
             const char* eq_tag = ((m.flags & (tfq5::FLAG_HAS_SU | tfq5::FLAG_HAS_SV)) != 0u) ? "+su/sv" : "";
+            char rate_lbl[48];
+            if (per_rowblk) {
+                snprintf(rate_lbl, sizeof(rate_lbl), "mix[%.1f..%.1fb,avg=%.2fb]", rb_min_r2 * 0.5, rb_max_r2 * 0.5, tensor_avg_bpw);
+            } else {
+                snprintf(rate_lbl, sizeof(rate_lbl), "%.1fb", m.rate_x2 * 0.5);
+            }
             if (orig_r != m.R || orig_c != m.C) {
-                printf("  %-52s [%6u, %5u] (pad %ux%u) %.1fb%s SNR=%5.2f dB xxh=0x%016llx\n",
-                       tname.c_str(), orig_r, orig_c, m.R, m.C, m.rate_x2 * 0.5, eq_tag, m.snr_db,
+                printf("  %-52s [%6u, %5u] (pad %ux%u) %s%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), orig_r, orig_c, m.R, m.C, rate_lbl, eq_tag, m.snr_db,
                        (unsigned long long)m.weight_xxh64);
             } else {
-                printf("  %-52s [%6u, %5u] %.1fb%s SNR=%5.2f dB xxh=0x%016llx\n",
-                       tname.c_str(), m.R, m.C, m.rate_x2 * 0.5, eq_tag, m.snr_db,
+                printf("  %-52s [%6u, %5u] %s%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), m.R, m.C, rate_lbl, eq_tag, m.snr_db,
                        (unsigned long long)m.weight_xxh64);
             }
         }
     }
+    (void)min_block_meta_off;
     fclose(f);
 
     double bpw = params_total
@@ -769,6 +838,9 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
         if (rate_cnt[r2]) {
             printf(" %.1fb:%llu(%.2fdB)", r2 * 0.5, (unsigned long long)rate_cnt[r2], rate_snr[r2] / rate_cnt[r2]);
         }
+    }
+    if (mixed_cnt) {
+        printf(" mix:%llu(%.2fdB)", (unsigned long long)mixed_cnt, mixed_snr / mixed_cnt);
     }
     printf(" [XXH64 verified]\n");
     return true;
@@ -827,7 +899,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::unordered_set<std::string> dir_seen;
-            for (const auto& fp : files) all_ok &= inspect_file(fp, verbose, &dir_seen);
+            for (const auto& fp : files) {
+                size_t sl = fp.find_last_of('/');
+                std::string base = (sl == std::string::npos) ? fp : fp.substr(sl + 1);
+                bool is_moe_layer_shard = (base.rfind("moe_L", 0) == 0 && base.size() > 6 &&
+                                           base.substr(base.size() - 6) == ".tffp5");
+                all_ok &= inspect_file(fp, verbose, is_moe_layer_shard ? nullptr : &dir_seen);
+            }
         } else {
             all_ok &= inspect_file(t, verbose, nullptr);
         }

@@ -175,8 +175,72 @@ def _parse_hex64(val: str | int) -> int:
     return int(str(val), 16) & 0xFFFFFFFFFFFFFFFF
 
 
+def _align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
 def _align16k(n: int) -> int:
     return (n + ALIGN_16K - 1) & ~(ALIGN_16K - 1)
+
+
+def _rowblk_meta_pad_bytes(nbr: int) -> int:
+    return (8 - (nbr & 7)) & 7
+
+
+def _rowblk_meta_bytes(nbr: int) -> int:
+    return _align8(nbr) + (nbr + 1) * 8
+
+
+def _pack_rowblk_meta(rowblk_rates: list[int], nbc: int) -> tuple[bytes, list[int]]:
+    nbr = len(rowblk_rates)
+    if nbr <= 0 or nbc <= 0:
+        raise ValueError(f"Invalid rowblk dims: nbr={nbr}, nbc={nbc}")
+    rates_i = [int(r) for r in rowblk_rates]
+    for br, r in enumerate(rates_i):
+        if r not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid rowblk_rates[{br}]={r} (expected 3..10)")
+    offs = [0]
+    acc = 0
+    for r in rates_i:
+        acc += nbc * 256 * r
+        offs.append(acc)
+    pad = b"\x00" * _rowblk_meta_pad_bytes(nbr)
+    blob = bytes(rates_i) + pad + struct.pack(f"<{nbr + 1}Q", *offs)
+    assert len(blob) == _rowblk_meta_bytes(nbr)
+    return blob, offs
+
+
+def _parse_rowblk_meta(
+    blob: bytes,
+    nbr: int,
+    nbc: int,
+    expected_word_count: int,
+) -> tuple[list[int], list[int]]:
+    need = _rowblk_meta_bytes(nbr)
+    if len(blob) < need:
+        raise TfqIntegrityError(f"Truncated block_meta: got {len(blob)}, need {need}")
+    rates = list(blob[:nbr])
+    pad_len = _rowblk_meta_pad_bytes(nbr)
+    pad = blob[nbr : nbr + pad_len]
+    if any(b != 0 for b in pad):
+        raise TfqIntegrityError("Non-zero padding bytes in rowblk block_meta")
+    offs = list(struct.unpack_from(f"<{nbr + 1}Q", blob, nbr + pad_len))
+    if offs[0] != 0:
+        raise TfqIntegrityError(f"rowblk_word_offs[0]={offs[0]} != 0")
+    acc = 0
+    for br, r in enumerate(rates):
+        if r not in TFQ5_VALID_RATES_X2:
+            raise TfqIntegrityError(f"Invalid rowblk_rates[{br}]={r} (expected 3..10)")
+        acc += nbc * 256 * r
+        if offs[br + 1] != acc:
+            raise TfqIntegrityError(
+                f"rowblk_word_offs[{br + 1}]={offs[br + 1]} != expected {acc}"
+            )
+    if offs[nbr] != expected_word_count:
+        raise TfqIntegrityError(
+            f"rowblk_word_offs[{nbr}]={offs[nbr]} != word_count={expected_word_count}"
+        )
+    return rates, offs
 
 
 def _xxh64_file(path: str | os.PathLike[str]) -> int:
@@ -289,7 +353,17 @@ def _inspect_tfp5_shard_for_manifest(
 
         f.seek(off_meta)
         raw_recs = [f.read(128) for _ in range(num_tensors)]
-        for rec in raw_recs:
+        parsed_hdrs = [struct.unpack("<56s9If4Q", rec) for rec in raw_recs]
+
+        max_susv_end_byte = off_su_sv
+        for p in parsed_hdrs:
+            _, R, C, _, _, _, tflags, _, su_off, sv_off, _, _, _, _, _ = p
+            if (tflags & TFQ5_FLAG_HAS_SU) and su_off != TFQ5_NO_VEC:
+                max_susv_end_byte = max(max_susv_end_byte, off_su_sv + (su_off + C) * 2)
+            if (tflags & TFQ5_FLAG_HAS_SV) and sv_off != TFQ5_NO_VEC:
+                max_susv_end_byte = max(max_susv_end_byte, off_su_sv + (sv_off + R) * 2)
+
+        for p in parsed_hdrs:
             (
                 raw_name,
                 R,
@@ -306,11 +380,48 @@ def _inspect_tfp5_shard_for_manifest(
                 word_count,
                 weight_xxh64,
                 block_meta_off,
-            ) = struct.unpack("<56s9If4Q", rec)
+            ) = p
             name = raw_name.split(b"\x00", 1)[0].decode("utf-8")
             nbr, nbc = R // 128, C // 128
             n_sc = nbr * nbc
-            blk_bytes = 256 * rate_x2 * 4
+            is_mixed = bool(tflags & TFQ5_FLAG_PER_ROWBLK_RATE)
+
+            rowblk_rates: Optional[list[int]] = None
+            rowblk_word_offs: Optional[list[int]] = None
+            bm_bytes_len = 0
+            bm_xxh64: Optional[str] = None
+
+            if is_mixed:
+                if rate_x2 != 0:
+                    raise TfqIntegrityError(
+                        f"Mixed-rowblk tensor '{name}' in {shard_abs} has non-zero rate_x2={rate_x2}"
+                    )
+                bm_bytes_len = _rowblk_meta_bytes(nbr)
+                if (
+                    block_meta_off == 0
+                    or (block_meta_off & 7) != 0
+                    or block_meta_off < max_susv_end_byte
+                    or block_meta_off + bm_bytes_len > off_weights
+                ):
+                    raise TfqIntegrityError(
+                        f"Invalid block_meta_off={block_meta_off} for '{name}' in {shard_abs}"
+                    )
+                f.seek(block_meta_off)
+                bm_raw = f.read(bm_bytes_len)
+                rowblk_rates, rowblk_word_offs = _parse_rowblk_meta(bm_raw, nbr, nbc, word_count)
+                bm_xxh64 = _hex64(xxh64(bm_raw))
+                avg_bpw = sum(rowblk_rates) / float(2 * nbr)
+            else:
+                if rate_x2 not in TFQ5_VALID_RATES_X2:
+                    raise TfqIntegrityError(
+                        f"Invalid uniform rate_x2={rate_x2} for '{name}' in {shard_abs}"
+                    )
+                if block_meta_off != 0:
+                    raise TfqIntegrityError(
+                        f"Uniform tensor '{name}' in {shard_abs} has non-zero block_meta_off={block_meta_off}"
+                    )
+                avg_bpw = rate_x2 / 2.0
+
             words_byte_off = off_weights + word_off * 4
             words_bytes = word_count * 4
             scales_byte_off = off_scales + sc_off * 2
@@ -348,18 +459,34 @@ def _inspect_tfp5_shard_for_manifest(
                 f.seek(sv_byte_off)
                 sv_xxh64 = _hex64(xxh64(f.read(sv_bytes)))
 
-            rowblk_bytes = nbc * blk_bytes
-            rowblk_xxh64 = [
-                _hex64(xxh64(memoryview(w_bytes)[br * rowblk_bytes : (br + 1) * rowblk_bytes]))
-                for br in range(nbr)
-            ]
-            block_xxh64: Optional[list[str]] = None
-            if include_block_hashes and (nbr * nbc) <= 4096:
-                mv_w = memoryview(w_bytes)
-                block_xxh64 = [
-                    _hex64(xxh64(mv_w[i * blk_bytes : (i + 1) * blk_bytes]))
-                    for i in range(nbr * nbc)
+            mv_w = memoryview(w_bytes)
+            if is_mixed:
+                assert rowblk_rates is not None and rowblk_word_offs is not None
+                rowblk_xxh64 = [
+                    _hex64(xxh64(mv_w[rowblk_word_offs[br] * 4 : rowblk_word_offs[br + 1] * 4]))
+                    for br in range(nbr)
                 ]
+                block_xxh64: Optional[list[str]] = None
+                if include_block_hashes and (nbr * nbc) <= 4096:
+                    block_xxh64 = []
+                    for br in range(nbr):
+                        blk_b = 256 * rowblk_rates[br] * 4
+                        base_b = rowblk_word_offs[br] * 4
+                        for bc in range(nbc):
+                            block_xxh64.append(_hex64(xxh64(mv_w[base_b + bc * blk_b : base_b + (bc + 1) * blk_b])))
+            else:
+                blk_bytes = 256 * rate_x2 * 4
+                rowblk_bytes = nbc * blk_bytes
+                rowblk_xxh64 = [
+                    _hex64(xxh64(mv_w[br * rowblk_bytes : (br + 1) * rowblk_bytes]))
+                    for br in range(nbr)
+                ]
+                block_xxh64 = None
+                if include_block_hashes and (nbr * nbc) <= 4096:
+                    block_xxh64 = [
+                        _hex64(xxh64(mv_w[i * blk_bytes : (i + 1) * blk_bytes]))
+                        for i in range(nbr * nbc)
+                    ]
 
             entry: dict[str, Any] = {
                 "name": name,
@@ -370,8 +497,9 @@ def _inspect_tfp5_shard_for_manifest(
                 "orig_R": int(orig_R or R),
                 "orig_C": int(orig_C or C),
                 "rate_x2": int(rate_x2),
-                "bpw": rate_x2 / 2.0,
+                "bpw": round(float(avg_bpw), 4),
                 "flags": int(tflags),
+                "per_rowblk_rate": is_mixed,
                 "snr_db": round(float(snr_db), 4) if math.isfinite(snr_db) else 0.0,
                 "scales_byte_off": int(scales_byte_off),
                 "scales_bytes": int(scales_bytes),
@@ -388,6 +516,11 @@ def _inspect_tfp5_shard_for_manifest(
                 "rowblk_xxh64": rowblk_xxh64,
                 "block_meta_off": int(block_meta_off),
             }
+            if is_mixed:
+                entry["rowblk_rates"] = rowblk_rates
+                entry["rowblk_word_offs"] = rowblk_word_offs
+                entry["block_meta_bytes"] = int(bm_bytes_len)
+                entry["block_meta_xxh64"] = bm_xxh64
             if block_xxh64 is not None:
                 entry["block_xxh64"] = block_xxh64
             entries.append(entry)
@@ -462,14 +595,35 @@ def _build_default_presets(available_rates_x2: list[int]) -> dict[str, dict[str,
     """Build named profile presets adapted to the rate tiers present in the repository."""
     if not available_rates_x2:
         return {}
-    lo = min(available_rates_x2)
-    hi = max(available_rates_x2)
+    has_mixed = 0 in available_rates_x2
+    uni_rates = [r for r in available_rates_x2 if r > 0]
+    if not uni_rates:
+        # Repository holds only mixed-rowblk (`rate_x2 == 0`) shards.
+        mixed_spec = {
+            "description": "Per-128-row-block mixed precision (FLAG_PER_ROWBLK_RATE)",
+            "default_rate_x2": 0,
+            "role_rates_x2": {},
+            "boundary_boost_x2": 0,
+            "prefer_mixed": True,
+        }
+        return {
+            "mixed": dict(mixed_spec),
+            "ultra": dict(mixed_spec),
+            "high": dict(mixed_spec),
+            "balanced": dict(mixed_spec),
+            "home": dict(mixed_spec),
+            "compact": dict(mixed_spec),
+            "tiny": dict(mixed_spec),
+        }
+
+    lo = min(uni_rates)
+    hi = max(uni_rates)
 
     def _clamp_rate(target: int) -> int:
-        return min(available_rates_x2, key=lambda r: (abs(r - target), -r))
+        return min(uni_rates, key=lambda r: (abs(r - target), -r))
 
     def _step_up(base: int, delta: int = 1) -> int:
-        higher = [r for r in available_rates_x2 if r >= base + delta]
+        higher = [r for r in uni_rates if r >= base + delta]
         return higher[0] if higher else hi
 
     compact_base = _clamp_rate(5) if hi >= 5 else lo  # ~2.5b
@@ -538,6 +692,14 @@ def _build_default_presets(available_rates_x2: list[int]) -> dict[str, dict[str,
             "boundary_boost_x2": 0,
         },
     }
+    if has_mixed:
+        presets["mixed"] = {
+            "description": "Per-128-row-block mixed precision (FLAG_PER_ROWBLK_RATE)",
+            "default_rate_x2": 0,
+            "role_rates_x2": {},
+            "boundary_boost_x2": 0,
+            "prefer_mixed": True,
+        }
     return presets
 
 
@@ -623,11 +785,23 @@ def build_profiles_manifest(
         for e in parsed:
             nm = e["name"]
             r2 = int(e["rate_x2"])
+            is_mixed = bool(e.get("per_rowblk_rate"))
             all_rates_x2.add(r2)
-            tier_key = f"{e['bpw']:.2f}b" if e.get("bits") == 225 else f"{r2 / 2.0:.1f}b"
+            if is_mixed:
+                tier_key = f"mixed-{e['bpw']:.2f}b"
+            elif e.get("bits") == 225:
+                tier_key = f"{e['bpw']:.2f}b"
+            else:
+                tier_key = f"{r2 / 2.0:.1f}b"
             t_info = tiers.setdefault(
                 tier_key,
-                {"rate_x2": r2, "bpw": e["bpw"], "format": e["format"], "shards": []},
+                {
+                    "rate_x2": r2,
+                    "bpw": e["bpw"],
+                    "format": e["format"],
+                    "per_rowblk_rate": is_mixed,
+                    "shards": [],
+                },
             )
             if rel not in t_info["shards"]:
                 t_info["shards"].append(rel)
@@ -732,17 +906,25 @@ def compute_tp_slice(
 
 
 def _tensor_slice_bytes(t_rec: dict[str, Any], rate_x2: int, tp_rank: int, tp_world: int) -> int:
-    """Exact payload byte cost (weights + scales + su + sv) of a tensor slice at `rate_x2`."""
+    """Exact payload byte cost (weights + scales + su + sv + block_meta) of a tensor slice at `rate_x2`."""
     r_info = t_rec["rates"][str(rate_x2)]
     sl = compute_tp_slice(
         t_rec["R"], t_rec["C"], t_rec["orig_R"], t_rec["orig_C"], t_rec.get("tp_dim", "none"), tp_rank, tp_world
     )
-    n_blks = (sl.br1 - sl.br0) * (sl.bc1 - sl.bc0)
-    w_bytes = n_blks * 256 * rate_x2 * 4
+    nbr_loc = sl.br1 - sl.br0
+    nbc_loc = sl.bc1 - sl.bc0
+    n_blks = nbr_loc * nbc_loc
+    if r_info.get("per_rowblk_rate"):
+        rb_rates = r_info["rowblk_rates"][sl.br0 : sl.br1]
+        w_bytes = sum(nbc_loc * 256 * int(r) * 4 for r in rb_rates)
+        bm_bytes = _rowblk_meta_bytes(nbr_loc)
+    else:
+        w_bytes = n_blks * 256 * rate_x2 * 4
+        bm_bytes = 0
     sc_bytes = n_blks * 2
     su_bytes = (sl.C_local * 2) if r_info.get("su_byte_off") is not None else 0
     sv_bytes = (sl.R_local * 2) if r_info.get("sv_byte_off") is not None else 0
-    return w_bytes + sc_bytes + su_bytes + sv_bytes
+    return w_bytes + sc_bytes + su_bytes + sv_bytes + bm_bytes
 
 
 def solve_bit_budget(
@@ -775,7 +957,10 @@ def solve_bit_budget(
     cur_bytes = fixed_bytes
 
     for name, t_rec in sorted(tensors.items()):
-        rates = sorted(int(k) for k in t_rec["rates"].keys())
+        rates = sorted(
+            (int(k) for k in t_rec["rates"].keys()),
+            key=lambda r: (float(t_rec["rates"][str(r)]["bpw"]), r),
+        )
         if not rates:
             raise ValueError(f"Tensor '{name}' has no rate tiers in manifest")
         avail_sorted[name] = rates
@@ -800,9 +985,11 @@ def solve_bit_budget(
         b_hi = _tensor_slice_bytes(t_rec, r_hi, tp_rank, tp_world)
         delta_b = max(1, b_hi - b_lo)
 
+        bpw_lo = float(t_rec["rates"][str(r_lo)]["bpw"])
+        bpw_hi = float(t_rec["rates"][str(r_hi)]["bpw"])
         snr_lo = float(t_rec["rates"][str(r_lo)].get("snr_db") or 0.0)
         snr_hi = float(t_rec["rates"][str(r_hi)].get("snr_db") or 0.0)
-        delta_snr = (snr_hi - snr_lo) if (snr_hi > snr_lo and snr_lo > 0.0) else (6.0206 * (r_hi - r_lo) / 2.0)
+        delta_snr = (snr_hi - snr_lo) if (snr_hi > snr_lo and snr_lo > 0.0) else (6.0206 * max(0.05, bpw_hi - bpw_lo))
         n_params = float(t_rec["orig_R"] * t_rec["orig_C"])
         gain = delta_snr * n_params * _sensitivity(name, t_rec)
         # Max-heap via negative gain-per-byte; deterministic tie-break on name
@@ -824,7 +1011,7 @@ def solve_bit_budget(
 
     tot_params = sum(t["orig_R"] * t["orig_C"] for t in tensors.values())
     avg_bpw = (
-        sum((chosen[n] / 2.0) * (tensors[n]["orig_R"] * tensors[n]["orig_C"]) for n in tensors)
+        sum(float(tensors[n]["rates"][str(chosen[n])]["bpw"]) * (tensors[n]["orig_R"] * tensors[n]["orig_C"]) for n in tensors)
         / float(max(tot_params, 1))
     )
     meta = {
@@ -847,7 +1034,7 @@ def resolve_profile_allocation(
 ) -> tuple[dict[str, int], dict[str, Any]]:
     """
     Resolve `--profile` (named preset, uniform rate `2.5b`, or GiB budget `24g`) into
-    per-tensor `rate_x2` assignments `{tensor_name: rate_x2}`.
+    per-tensor `rate_x2` assignments `{tensor_name: rate_x2}` (`0` denotes mixed-rowblk).
     """
     prof = profile.strip()
     gib = _parse_gib_budget(prof)
@@ -865,7 +1052,7 @@ def resolve_profile_allocation(
             if uni_r2 not in avail:
                 raise ValueError(
                     f"Rate {uni_r2 / 2.0:.1f}b (rate_x2={uni_r2}) not available for '{name}' "
-                    f"(available: {[r / 2.0 for r in avail]})"
+                    f"(available: {[t_rec['rates'][str(r)]['bpw'] for r in avail]})"
                 )
             chosen[name] = uni_r2
         return chosen, {"mode": "uniform", "profile": prof, "avg_bpw": uni_r2 / 2.0}
@@ -879,6 +1066,7 @@ def resolve_profile_allocation(
             f"a uniform rate (e.g. '3.0b'), or a GiB budget (e.g. '24g')."
         )
     spec = presets[key]
+    prefer_mixed = bool(spec.get("prefer_mixed", False))
     default_r2 = int(spec.get("default_rate_x2", 6))
     role_map = {str(k).lower(): int(v) for k, v in (spec.get("role_rates_x2") or {}).items()}
     boundary_boost = int(spec.get("boundary_boost_x2", 0))
@@ -887,6 +1075,9 @@ def resolve_profile_allocation(
     chosen = {}
     for name, t_rec in sorted(tensors.items()):
         avail = sorted(int(k) for k in t_rec["rates"].keys())
+        if prefer_mixed and 0 in avail:
+            chosen[name] = 0
+            continue
         if name in explicit_map:
             want = explicit_map[name]
         else:
@@ -896,12 +1087,21 @@ def resolve_profile_allocation(
             if boundary_boost > 0 and lidx is not None and num_layers > 2:
                 if int(lidx) == 0 or int(lidx) == num_layers - 1:
                     want += boundary_boost
-        # Snap to nearest available rate (preferring >= want if equidistant)
-        chosen[name] = min(avail, key=lambda r: (abs(r - want), 0 if r >= want else 1))
+        if want == 0 and 0 in avail:
+            chosen[name] = 0
+            continue
+        cands = [r for r in avail if r > 0] if any(r > 0 for r in avail) else avail
+        chosen[name] = min(
+            cands,
+            key=lambda r: (
+                abs(float(t_rec["rates"][str(r)]["bpw"]) * 2.0 - want),
+                0 if float(t_rec["rates"][str(r)]["bpw"]) * 2.0 >= want else 1,
+            ),
+        )
 
     tot_params = sum(t["orig_R"] * t["orig_C"] for t in tensors.values())
     avg_bpw = (
-        sum((chosen[n] / 2.0) * (tensors[n]["orig_R"] * tensors[n]["orig_C"]) for n in tensors)
+        sum(float(tensors[n]["rates"][str(chosen[n])]["bpw"]) * (tensors[n]["orig_R"] * tensors[n]["orig_C"]) for n in tensors)
         / float(max(tot_params, 1))
     )
     return chosen, {"mode": "preset", "profile": key, "avg_bpw": round(avg_bpw, 4)}
@@ -1071,10 +1271,18 @@ def _verify_tfq5_weight_payload(
       - Full tensor -> verify against `weight_xxh64`
       - Col-TP slice -> verify each pulled row-block against `rowblk_xxh64` (and `block_xxh64` if present)
       - Row-TP slice -> verify each pulled 128x128 super-block against `block_xxh64`
+    Supports both uniform (`rate_x2 in 3..10`) and mixed-rowblk (`FLAG_PER_ROWBLK_RATE`).
     Returns the `XXH64` of the pulled local weight payload (to embed in output `Tfp5TensorMeta`).
     """
-    blk_bytes = 256 * rate_x2 * 4
-    expected_len = (sl.br1 - sl.br0) * (sl.bc1 - sl.bc0) * blk_bytes
+    is_mixed = bool(r_info.get("per_rowblk_rate"))
+    if is_mixed:
+        rb_rates = [int(r) for r in r_info["rowblk_rates"]]
+        nbc_loc = sl.bc1 - sl.bc0
+        expected_len = sum(nbc_loc * 256 * rb_rates[br] * 4 for br in range(sl.br0, sl.br1))
+    else:
+        blk_bytes = 256 * rate_x2 * 4
+        expected_len = (sl.br1 - sl.br0) * (sl.bc1 - sl.bc0) * blk_bytes
+
     if len(w_bytes) != expected_len:
         raise TfqIntegrityError(
             f"Weight byte count mismatch for '{name}': got {len(w_bytes)}, expected {expected_len}"
@@ -1096,30 +1304,31 @@ def _verify_tfq5_weight_payload(
     if block_hashes is not None:
         pos = 0
         for br in range(sl.br0, sl.br1):
+            blk_b = (256 * rb_rates[br] * 4) if is_mixed else (256 * rate_x2 * 4)
             for bc in range(sl.bc0, sl.bc1):
-                got_b = xxh64(mv[pos : pos + blk_bytes])
+                got_b = xxh64(mv[pos : pos + blk_b])
                 exp_b = _parse_hex64(block_hashes[br * sl.nbc_total + bc])
                 if got_b != exp_b:
                     raise TfqIntegrityError(
                         f"XXH64 block mismatch for '{name}' block ({br},{bc}): "
                         f"got {_hex64(got_b)}, expected {_hex64(exp_b)}"
                     )
-                pos += blk_bytes
+                pos += blk_b
         return local_hash
 
     rowblk_hashes = r_info.get("rowblk_xxh64")
     if rowblk_hashes is not None and sl.bc0 == 0 and sl.bc1 == sl.nbc_total:
-        rb_bytes = sl.nbc_total * blk_bytes
         pos = 0
         for br in range(sl.br0, sl.br1):
-            got_rb = xxh64(mv[pos : pos + rb_bytes])
+            rb_b = sl.nbc_total * 256 * (rb_rates[br] if is_mixed else rate_x2) * 4
+            got_rb = xxh64(mv[pos : pos + rb_b])
             exp_rb = _parse_hex64(rowblk_hashes[br])
             if got_rb != exp_rb:
                 raise TfqIntegrityError(
                     f"XXH64 row-block mismatch for '{name}' br={br}: "
                     f"got {_hex64(got_rb)}, expected {_hex64(exp_rb)}"
                 )
-            pos += rb_bytes
+            pos += rb_b
         return local_hash
 
     return local_hash
@@ -1134,23 +1343,26 @@ def write_tfp5_shard(
 
     Each item in `tensors` must contain:
       `name`, `R`, `C`, `orig_R`, `orig_C`, `rate_x2`, `snr_db`,
-      `scales_bytes`, `words_bytes`, optional `su_bytes`, optional `sv_bytes`.
+      `scales_bytes`, `words_bytes`, optional `su_bytes`, optional `sv_bytes`,
+      optional `per_rowblk_rate` + `rowblk_rates` (sets `FLAG_PER_ROWBLK_RATE`,
+      writes `block_meta` after `su_sv` padded to 16 KiB before `off_weights`).
     Returns total shard bytes written.
     """
-    meta_blobs: list[bytes] = []
+    prepared: list[dict[str, Any]] = []
     scale_blobs: list[bytes] = []
     susv_blobs: list[bytes] = []
+    bmeta_blobs: list[bytes] = []
     word_blobs: list[bytes] = []
 
     sc_off = 0
     susv_off = 0
+    bmeta_rel_off = 0
     w_off = 0
 
     for item in tensors:
         name = str(item["name"])
         R, C = int(item["R"]), int(item["C"])
         orig_R, orig_C = int(item["orig_R"]), int(item["orig_C"])
-        rate_x2 = int(item["rate_x2"])
         snr_db = float(item.get("snr_db", 0.0))
 
         sc_b = bytes(item["scales_bytes"])
@@ -1158,6 +1370,7 @@ def write_tfp5_shard(
         su_b = bytes(item["su_bytes"]) if item.get("su_bytes") else b""
         sv_b = bytes(item["sv_bytes"]) if item.get("sv_bytes") else b""
 
+        is_mixed = bool(item.get("per_rowblk_rate")) or (item.get("rowblk_rates") is not None)
         tflags = 0
         if su_b:
             tflags |= TFQ5_FLAG_HAS_SU
@@ -1178,42 +1391,88 @@ def write_tfp5_shard(
         w_count = len(w_b) // 4
         w_hash = xxh64(w_b)
 
-        name_raw = name.encode("utf-8")[:55].ljust(56, b"\x00")
-        rec = struct.pack(
-            "<56s9If4Q",
-            name_raw,
-            R,
-            C,
-            orig_R,
-            orig_C,
-            rate_x2,
-            tflags,
-            sc_off,
-            su_off,
-            sv_off,
-            snr_db,
-            w_off,
-            w_count,
-            w_hash,
-            0,
+        rel_bm_off: Optional[int] = None
+        if is_mixed:
+            rb_rates = [int(r) for r in item["rowblk_rates"]]
+            nbr, nbc = R // 128, C // 128
+            if len(rb_rates) != nbr:
+                raise ValueError(f"rowblk_rates len {len(rb_rates)} != R/128 ({nbr}) for '{name}'")
+            bm_blob, bm_offs = _pack_rowblk_meta(rb_rates, nbc)
+            if bm_offs[nbr] != w_count:
+                raise ValueError(
+                    f"Mixed-rowblk word_count mismatch for '{name}': got {w_count}, expected {bm_offs[nbr]}"
+                )
+            tflags |= TFQ5_FLAG_PER_ROWBLK_RATE
+            rate_x2 = 0
+            # Pad previous bmeta_rel_off to 8-byte boundary (each bm_blob is already 8-byte multiple)
+            assert (bmeta_rel_off & 7) == 0 and (len(bm_blob) & 7) == 0
+            rel_bm_off = bmeta_rel_off
+            bmeta_blobs.append(bm_blob)
+            bmeta_rel_off += len(bm_blob)
+        else:
+            rate_x2 = int(item["rate_x2"])
+
+        prepared.append(
+            {
+                "name": name,
+                "R": R,
+                "C": C,
+                "orig_R": orig_R,
+                "orig_C": orig_C,
+                "rate_x2": rate_x2,
+                "tflags": tflags,
+                "sc_off": sc_off,
+                "su_off": su_off,
+                "sv_off": sv_off,
+                "snr_db": snr_db,
+                "w_off": w_off,
+                "w_count": w_count,
+                "w_hash": w_hash,
+                "rel_bm_off": rel_bm_off,
+            }
         )
-        assert len(rec) == 128
-        meta_blobs.append(rec)
         scale_blobs.append(sc_b)
         word_blobs.append(w_b)
         sc_off += len(sc_b) // 2
         w_off += w_count
 
-    meta_all = b"".join(meta_blobs)
     scales_all = b"".join(scale_blobs)
     susv_all = b"".join(susv_blobs)
+    bmeta_all = b"".join(bmeta_blobs)
     words_all = b"".join(word_blobs)
 
     off_meta = 64
-    off_scales = _align16k(off_meta + len(meta_all))
+    off_scales = _align16k(off_meta + len(prepared) * 128)
     off_su_sv = _align16k(off_scales + len(scales_all))
-    off_weights = _align16k(off_su_sv + len(susv_all))
+    bmeta_section_off = _align8(off_su_sv + len(susv_all))
+    off_weights = _align16k(bmeta_section_off + len(bmeta_all))
     total_size = _align16k(off_weights + len(words_all))
+
+    meta_blobs: list[bytes] = []
+    for p in prepared:
+        bm_abs = (bmeta_section_off + p["rel_bm_off"]) if p["rel_bm_off"] is not None else 0
+        name_raw = p["name"].encode("utf-8")[:55].ljust(56, b"\x00")
+        rec = struct.pack(
+            "<56s9If4Q",
+            name_raw,
+            p["R"],
+            p["C"],
+            p["orig_R"],
+            p["orig_C"],
+            p["rate_x2"],
+            p["tflags"],
+            p["sc_off"],
+            p["su_off"],
+            p["sv_off"],
+            p["snr_db"],
+            p["w_off"],
+            p["w_count"],
+            p["w_hash"],
+            bm_abs,
+        )
+        assert len(rec) == 128
+        meta_blobs.append(rec)
+    meta_all = b"".join(meta_blobs)
 
     hdr = struct.pack(
         "<4I6Q",
@@ -1238,6 +1497,8 @@ def write_tfp5_shard(
     buf[off_meta : off_meta + len(meta_all)] = meta_all
     buf[off_scales : off_scales + len(scales_all)] = scales_all
     buf[off_su_sv : off_su_sv + len(susv_all)] = susv_all
+    if bmeta_all:
+        buf[bmeta_section_off : bmeta_section_off + len(bmeta_all)] = bmeta_all
     buf[off_weights : off_weights + len(words_all)] = words_all
     tmp_p.write_bytes(buf)
     os.replace(tmp_p, out_p)
@@ -1334,7 +1595,11 @@ def pull_profile(
             tp_rank,
             tp_world,
         )
-        blk_bytes = 256 * r2 * 4
+        is_mixed = bool(r_info.get("per_rowblk_rate"))
+        rb_rates_all: Optional[list[int]] = [int(r) for r in r_info["rowblk_rates"]] if is_mixed else None
+        rb_word_offs_all: Optional[list[int]] = [int(o) for o in r_info["rowblk_word_offs"]] if is_mixed else None
+        local_rb_rates: Optional[list[int]] = rb_rates_all[sl.br0 : sl.br1] if rb_rates_all is not None else None
+
         safe_key = f"{_sanitize_part_key(name)}_r{r2}_n{tp_rank}of{tp_world}"
         w_part = parts_dir / f"{safe_key}.weights.part"
         sc_part = parts_dir / f"{safe_key}.scales.part"
@@ -1342,7 +1607,13 @@ def pull_profile(
         sv_part = parts_dir / f"{safe_key}.sv.part"
 
         # 4a. Weight ranges (with .part resume + strict XXH64 verification)
-        w_expected_len = (sl.br1 - sl.br0) * (sl.bc1 - sl.bc0) * blk_bytes
+        if is_mixed:
+            assert local_rb_rates is not None and rb_rates_all is not None and rb_word_offs_all is not None
+            w_expected_len = sum((sl.bc1 - sl.bc0) * 256 * r * 4 for r in local_rb_rates)
+        else:
+            blk_bytes = 256 * r2 * 4
+            w_expected_len = (sl.br1 - sl.br0) * (sl.bc1 - sl.bc0) * blk_bytes
+
         w_bytes: Optional[bytes] = None
         if w_part.is_file() and w_part.stat().st_size == w_expected_len:
             cand_w = w_part.read_bytes()
@@ -1355,10 +1626,20 @@ def pull_profile(
 
         if w_bytes is None:
             w_base = int(r_info["words_byte_off"])
-            w_ranges = [
-                (w_base + (br * sl.nbc_total + sl.bc0) * blk_bytes, (sl.bc1 - sl.bc0) * blk_bytes)
-                for br in range(sl.br0, sl.br1)
-            ]
+            if is_mixed:
+                assert rb_rates_all is not None and rb_word_offs_all is not None
+                w_ranges = []
+                for br in range(sl.br0, sl.br1):
+                    blk_b = 256 * rb_rates_all[br] * 4
+                    rb_off = w_base + rb_word_offs_all[br] * 4 + sl.bc0 * blk_b
+                    rb_len = (sl.bc1 - sl.bc0) * blk_b
+                    w_ranges.append((rb_off, rb_len))
+            else:
+                blk_bytes = 256 * r2 * 4
+                w_ranges = [
+                    (w_base + (br * sl.nbc_total + sl.bc0) * blk_bytes, (sl.bc1 - sl.bc0) * blk_bytes)
+                    for br in range(sl.br0, sl.br1)
+                ]
             w_bytes = _fetch_ranges_coalesced(transport, shard, w_ranges)
             try:
                 _verify_tfq5_weight_payload(name, w_bytes, r_info, sl, r2)
@@ -1429,13 +1710,19 @@ def pull_profile(
                     raise TfqIntegrityError(f"sv XXH64 mismatch for '{name}'")
                 sv_part.write_bytes(sv_bytes)
 
-        return {
+        out_item: dict[str, Any] = {
             "name": name,
             "R": sl.R_local,
             "C": sl.C_local,
             "orig_R": sl.orig_R_local,
             "orig_C": sl.orig_C_local,
-            "rate_x2": r2,
+            "rate_x2": 0 if is_mixed else r2,
+            "per_rowblk_rate": is_mixed,
+            "bpw": (
+                round(sum(local_rb_rates) / float(2 * len(local_rb_rates)), 4)
+                if (is_mixed and local_rb_rates)
+                else (r2 / 2.0)
+            ),
             "snr_db": float(r_info.get("snr_db", 0.0)),
             "tp_dim": sl.tp_dim,
             "br0": sl.br0,
@@ -1447,6 +1734,9 @@ def pull_profile(
             "sv_bytes": sv_bytes,
             "words_bytes": w_bytes,
         }
+        if is_mixed and local_rb_rates is not None:
+            out_item["rowblk_rates"] = local_rb_rates
+        return out_item
 
     tensor_names = sorted(tensors_meta.keys())
     pulled_map: dict[str, dict[str, Any]] = {}
@@ -1481,7 +1771,9 @@ def pull_profile(
             {
                 "name": item["name"],
                 "rate_x2": item["rate_x2"],
-                "bpw": item["rate_x2"] / 2.0,
+                "bpw": item["bpw"],
+                "per_rowblk_rate": item["per_rowblk_rate"],
+                **({"rowblk_rates": item["rowblk_rates"]} if item.get("rowblk_rates") is not None else {}),
                 "orig_shape": [item["orig_R"], item["orig_C"]],
                 "pad_shape": [item["R"], item["C"]],
                 "tp_dim": item["tp_dim"],

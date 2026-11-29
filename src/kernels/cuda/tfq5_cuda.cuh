@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace tfq5_cuda {
 
@@ -296,41 +297,46 @@ __device__ __forceinline__ void tfq5_mma_f16_16x16x16(
     );
 }
 
+#define TFQ5_DEV_SWITCH_RATE(RATE_EXPR, ...) \
+    switch (RATE_EXPR) { \
+        case 3u:  { constexpr int R__ = 3;  __VA_ARGS__; break; } \
+        case 4u:  { constexpr int R__ = 4;  __VA_ARGS__; break; } \
+        case 5u:  { constexpr int R__ = 5;  __VA_ARGS__; break; } \
+        case 6u:  { constexpr int R__ = 6;  __VA_ARGS__; break; } \
+        case 7u:  { constexpr int R__ = 7;  __VA_ARGS__; break; } \
+        case 8u:  { constexpr int R__ = 8;  __VA_ARGS__; break; } \
+        case 9u:  { constexpr int R__ = 9;  __VA_ARGS__; break; } \
+        default:  { constexpr int R__ = 10; __VA_ARGS__; break; } \
+    }
+
 // ============================================================================
 // 3. Split-K Decode Kernel A: Ultra-Lean rows==1 half2 Warp-Dot (4.25 KiB SMEM)
 //    grid = (N / 128, ksplit, 1), block = 256 (8 warps = 128 output rows).
 //    Fuses FWHT-128 + sv when ksplit == 1; writes YR partials when ksplit > 1.
 // ============================================================================
 template <int RATE_X2, bool OUT_BF16>
-__global__ void tfq5_decode_mv1_sk_kernel(
-    const uint32_t* __restrict__ W,
-    const __half* __restrict__ scales,
-    const uint16_t* __restrict__ lut_fp16,
+__device__ __forceinline__ void tfq5_decode_mv1_sk_body(
+    const uint32_t* __restrict__ W_rb,
+    const __half* __restrict__ sc_row,
+    const uint16_t* __restrict__ sm_lut,
     const __half* __restrict__ X_rot,
     const __half* __restrict__ sv,
     void* __restrict__ OUT,
-    uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
+    uint32_t* sm_x_h2,
+    float* sm_out,
+    uint32_t rb, uint32_t kp,
+    uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off
 ) {
     constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
-    const uint32_t rb = blockIdx.x, kp = blockIdx.y;
     const uint32_t r0 = rb * 128u;
-    if (r0 >= n) return;
     const uint32_t n_bc = k >> 7;
     const uint32_t chunk = (n_bc + ksplit - 1u) / ksplit;
     const uint32_t bc0 = kp * chunk;
     const uint32_t bc1 = (bc0 + chunk < n_bc) ? (bc0 + chunk) : n_bc;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint32_t g = lane >> 2, t = lane & 3u;
+    (void)ldo;
 
-    __shared__ uint16_t sm_lut[2048];
-    __shared__ uint32_t sm_x_h2[64]; // 128 halfs = 64 half2
-    __shared__ float    sm_out[128];
-
-    for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
-    __syncthreads();
-
-    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
-    const uint64_t blk_row_base = static_cast<uint64_t>(rb) * n_bc;
     float acc_lo = 0.0f, acc_hi = 0.0f;
 
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
@@ -338,11 +344,11 @@ __global__ void tfq5_decode_mv1_sk_kernel(
             sm_x_h2[tid] = *reinterpret_cast<const uint32_t*>(X_rot + bc * 128u + tid * 2u);
         }
         __syncthreads();
-        const uint64_t blk_w = (blk_row_base + bc) * (64ull * TW);
+        const uint64_t blk_w = static_cast<uint64_t>(bc) * (64ull * TW);
         float blk_lo = 0.0f, blk_hi = 0.0f;
         #pragma unroll
         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
-            const uint32_t* tw_ptr = W + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
+            const uint32_t* tw_ptr = W_rb + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
             uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
             tfq5_decode_b_fp16<RATE_X2>(tw_ptr, sm_lut, lane, b0_lo, b1_lo, b0_hi, b1_hi);
             float2 x0 = __half22float2(u32_to_h2(sm_x_h2[tc8 * 8u + t]));
@@ -404,46 +410,90 @@ __global__ void tfq5_decode_mv1_sk_kernel(
     }
 }
 
-// ============================================================================
-// 4. Split-K Decode Kernel B: Direct m16n8k16 Tensor Core Decode (rows=1..16)
-//    ZERO SMEM weight staging! grid = (N / 128, ksplit, ceil(rows / 16)), block = 256.
-// ============================================================================
 template <int RATE_X2, bool OUT_BF16>
-__global__ void tfq5_decode_mma_sk_kernel(
+__global__ void tfq5_decode_mv1_sk_kernel(
     const uint32_t* __restrict__ W,
     const __half* __restrict__ scales,
     const uint16_t* __restrict__ lut_fp16,
     const __half* __restrict__ X_rot,
     const __half* __restrict__ sv,
     void* __restrict__ OUT,
-    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
+    uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
 ) {
     constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
-    const uint32_t rb = blockIdx.x, kp = blockIdx.y, m0 = blockIdx.z * 16u;
+    const uint32_t rb = blockIdx.x, kp = blockIdx.y;
+    if (rb * 128u >= n) return;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ uint32_t sm_x_h2[64];
+    __shared__ float    sm_out[128];
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + static_cast<uint64_t>(rb) * n_bc * (64ull * TW);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    tfq5_decode_mv1_sk_body<RATE_X2, OUT_BF16>(W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_x_h2, sm_out, rb, kp, n, k, ldo, ksplit, row_off);
+}
+
+template <bool OUT_BF16>
+__global__ void tfq5_decode_mv1_sk_mixed_kernel(
+    const uint32_t* __restrict__ W,
+    const __half* __restrict__ scales,
+    const uint16_t* __restrict__ lut_fp16,
+    const uint8_t* __restrict__ rowblk_rates,
+    const uint64_t* __restrict__ rowblk_word_offs,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
+) {
+    const uint32_t rb = blockIdx.x, kp = blockIdx.y;
+    if (rb * 128u >= n) return;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ uint32_t sm_x_h2[64];
+    __shared__ float    sm_out[128];
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + __ldg(&rowblk_word_offs[rb]);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    const uint32_t r2 = static_cast<uint32_t>(__ldg(&rowblk_rates[rb]));
+    TFQ5_DEV_SWITCH_RATE(r2, tfq5_decode_mv1_sk_body<R__, OUT_BF16>(
+        W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_x_h2, sm_out, rb, kp, n, k, ldo, ksplit, row_off
+    ));
+}
+
+// ============================================================================
+// 4. Split-K Decode Kernel B: Direct m16n8k16 Tensor Core Decode (rows=1..16)
+//    ZERO SMEM weight staging! grid = (N / 128, ksplit, ceil(rows / 16)), block = 256.
+// ============================================================================
+union Tfq5DecodeMmaSmBuf {
+    __half a[16 * 136];
+    float  out[16 * 128];
+};
+
+template <int RATE_X2, bool OUT_BF16>
+__device__ __forceinline__ void tfq5_decode_mma_sk_body(
+    const uint32_t* __restrict__ W_rb,
+    const __half* __restrict__ sc_row,
+    const uint16_t* __restrict__ sm_lut,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    Tfq5DecodeMmaSmBuf& sm_buf,
+    uint32_t rb, uint32_t kp, uint32_t m0, uint32_t nb,
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off
+) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
     const uint32_t r0 = rb * 128u;
-    if (m0 >= rows || r0 >= n) return;
-    const uint32_t nb = (rows - m0 < 16u) ? (rows - m0) : 16u;
     const uint32_t n_bc = k >> 7;
     const uint32_t chunk = (n_bc + ksplit - 1u) / ksplit;
     const uint32_t bc0 = kp * chunk;
     const uint32_t bc1 = (bc0 + chunk < n_bc) ? (bc0 + chunk) : n_bc;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
 
-    __shared__ uint16_t sm_lut[2048];
-    __shared__ union {
-        __half a[16 * 136];
-        float  out[16 * 128];
-    } sm_buf;
-
-    for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
-    __syncthreads();
-
-    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
-    const uint64_t blk_row_base = static_cast<uint64_t>(rb) * n_bc;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
-        // 16 rows x 128 halfs = 256 uint4 loads = 1 uint4/thread!
         const uint32_t rl = tid >> 4, cl = (tid & 15u) << 3;
         uint4 xv = (rl < nb)
             ? *reinterpret_cast<const uint4*>(X_rot + static_cast<uint64_t>(m0 + rl) * k + bc * 128u + cl)
@@ -452,10 +502,10 @@ __global__ void tfq5_decode_mma_sk_kernel(
         __syncthreads();
 
         float b0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        const uint64_t blk_w = (blk_row_base + bc) * (64ull * TW);
+        const uint64_t blk_w = static_cast<uint64_t>(bc) * (64ull * TW);
         #pragma unroll
         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
-            const uint32_t* tw_ptr = W + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
+            const uint32_t* tw_ptr = W_rb + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
             uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
             tfq5_decode_b_fp16<RATE_X2>(tw_ptr, sm_lut, lane, b0_lo, b1_lo, b0_hi, b1_hi);
             tfq5_mma_f16_16x16x16(b0, sm_buf.a, tc8 * 16u, b0_lo, b1_lo, b0_hi, b1_hi, lane);
@@ -524,40 +574,84 @@ __global__ void tfq5_decode_mma_sk_kernel(
     }
 }
 
-// ============================================================================
-// 5. BM=64, BN=128 FP16 Tensor Core Prefill (m16n8k16, ZERO SMEM weight staging!)
-//    grid = (N / 128, ceil(rows / 64), 1), block = 256 (8 warps = 128 N-rows).
-//    Total SMEM = 21.4 KiB -> high occupancy + 4x M-tile B-fragment register reuse!
-// ============================================================================
 template <int RATE_X2, bool OUT_BF16>
-__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
+__global__ void tfq5_decode_mma_sk_kernel(
     const uint32_t* __restrict__ W,
     const __half* __restrict__ scales,
     const uint16_t* __restrict__ lut_fp16,
     const __half* __restrict__ X_rot,
     const __half* __restrict__ sv,
     void* __restrict__ OUT,
-    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t row_off = 0u
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
 ) {
     constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
-    const uint32_t rb = blockIdx.x, m0 = blockIdx.y * 64u;
+    const uint32_t rb = blockIdx.x, kp = blockIdx.y, m0 = blockIdx.z * 16u;
+    if (m0 >= rows || rb * 128u >= n) return;
+    const uint32_t nb = (rows - m0 < 16u) ? (rows - m0) : 16u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ Tfq5DecodeMmaSmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + static_cast<uint64_t>(rb) * n_bc * (64ull * TW);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    tfq5_decode_mma_sk_body<RATE_X2, OUT_BF16>(W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_buf, rb, kp, m0, nb, rows, n, k, ldo, ksplit, row_off);
+}
+
+template <bool OUT_BF16>
+__global__ void tfq5_decode_mma_sk_mixed_kernel(
+    const uint32_t* __restrict__ W,
+    const __half* __restrict__ scales,
+    const uint16_t* __restrict__ lut_fp16,
+    const uint8_t* __restrict__ rowblk_rates,
+    const uint64_t* __restrict__ rowblk_word_offs,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t ksplit, uint32_t row_off = 0u
+) {
+    const uint32_t rb = blockIdx.x, kp = blockIdx.y, m0 = blockIdx.z * 16u;
+    if (m0 >= rows || rb * 128u >= n) return;
+    const uint32_t nb = (rows - m0 < 16u) ? (rows - m0) : 16u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ Tfq5DecodeMmaSmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + __ldg(&rowblk_word_offs[rb]);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    const uint32_t r2 = static_cast<uint32_t>(__ldg(&rowblk_rates[rb]));
+    TFQ5_DEV_SWITCH_RATE(r2, tfq5_decode_mma_sk_body<R__, OUT_BF16>(
+        W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_buf, rb, kp, m0, nb, rows, n, k, ldo, ksplit, row_off
+    ));
+}
+
+// ============================================================================
+// 5. BM=64, BN=128 FP16 Tensor Core Prefill (m16n8k16, ZERO SMEM weight staging!)
+//    grid = (N / 128, ceil(rows / 64), 1), block = 256 (8 warps = 128 N-rows).
+//    Total SMEM = 21.4 KiB -> high occupancy + 4x M-tile B-fragment register reuse!
+// ============================================================================
+union Tfq5PrefillFp16SmBuf {
+    __half a[64 * 136];
+    float  out[32 * 128];
+};
+
+template <int RATE_X2, bool OUT_BF16>
+__device__ __forceinline__ void tfq5_prefill_fp16_body(
+    const uint32_t* __restrict__ W_rb,
+    const __half* __restrict__ sc_row,
+    const uint16_t* __restrict__ sm_lut,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    Tfq5PrefillFp16SmBuf& sm_buf,
+    uint32_t rb, uint32_t m0, uint32_t nb,
+    uint32_t k, uint32_t ldo, uint32_t row_off
+) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
     const uint32_t r0 = rb * 128u;
-    if (m0 >= rows || r0 >= n) return;
-    const uint32_t nb = (rows - m0 < 64u) ? (rows - m0) : 64u;
     const uint32_t n_bc = k >> 7;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
-
-    __shared__ uint16_t sm_lut[2048];
-    __shared__ union {
-        __half a[64 * 136];
-        float  out[32 * 128];
-    } sm_buf;
-
-    for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
-    __syncthreads();
-
-    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
-    const uint64_t blk_row_base = static_cast<uint64_t>(rb) * n_bc;
 
     float acc[4][8];
     #pragma unroll
@@ -567,7 +661,6 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
     }
 
     for (uint32_t bc = 0u; bc < n_bc; ++bc) {
-        // 64 rows x 128 halfs = 1024 uint4 loads = 4 uint4/thread
         #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
             uint32_t idx = s * 256u + tid;
@@ -586,10 +679,10 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
             for (int i = 0; i < 8; ++i) b0[ms][i] = 0.0f;
         }
 
-        const uint64_t blk_w = (blk_row_base + bc) * (64ull * TW);
+        const uint64_t blk_w = static_cast<uint64_t>(bc) * (64ull * TW);
         #pragma unroll
         for (uint32_t tc8 = 0u; tc8 < 8u; ++tc8) {
-            const uint32_t* tw_ptr = W + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
+            const uint32_t* tw_ptr = W_rb + blk_w + static_cast<uint64_t>(8u * tc8 + warp) * TW;
             uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
             tfq5_decode_b_fp16<RATE_X2>(tw_ptr, sm_lut, lane, b0_lo, b1_lo, b0_hi, b1_hi);
             #pragma unroll
@@ -608,7 +701,6 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
         __syncthreads();
     }
 
-    // Two-pass 32-row fused FWHT-128 + sv epilogue over sm_buf.out
     const uint32_t r_lo = lane >> 2, r_hi = r_lo + 8u;
     const uint32_t c_lo = warp * 16u + ((lane & 3u) << 1);
     const uint32_t c_hi = c_lo + 8u;
@@ -665,44 +757,86 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
     }
 }
 
-// ============================================================================
-// 6. Ada/Hopper/Blackwell (sm_89/sm_90/sm_120/sm_121) FP8 Tensor Core Prefill
-//    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
-//    - Uses lut_e4m3[2048] (2 KiB SMEM!) + perm16 dynamic e4m3 X_rot staging
-//    - ZERO SMEM weight staging, ZERO warp shuffles, 2x FP8 Tensor Core TFLOPS!
-// ============================================================================
 template <int RATE_X2, bool OUT_BF16>
-__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
+__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_kernel(
     const uint32_t* __restrict__ W,
     const __half* __restrict__ scales,
-    const uint8_t* __restrict__ lut_e4m3,
+    const uint16_t* __restrict__ lut_fp16,
     const __half* __restrict__ X_rot,
     const __half* __restrict__ sv,
     void* __restrict__ OUT,
     uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t row_off = 0u
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
     const uint32_t rb = blockIdx.x, m0 = blockIdx.y * 64u;
-    const uint32_t r0 = rb * 128u;
-    if (m0 >= rows || r0 >= n) return;
+    if (m0 >= rows || rb * 128u >= n) return;
     const uint32_t nb = (rows - m0 < 64u) ? (rows - m0) : 64u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ Tfq5PrefillFp16SmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + static_cast<uint64_t>(rb) * n_bc * (64ull * TW);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    tfq5_prefill_fp16_body<RATE_X2, OUT_BF16>(W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_buf, rb, m0, nb, k, ldo, row_off);
+}
+
+template <bool OUT_BF16>
+__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp16_mixed_kernel(
+    const uint32_t* __restrict__ W,
+    const __half* __restrict__ scales,
+    const uint16_t* __restrict__ lut_fp16,
+    const uint8_t* __restrict__ rowblk_rates,
+    const uint64_t* __restrict__ rowblk_word_offs,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t row_off = 0u
+) {
+    const uint32_t rb = blockIdx.x, m0 = blockIdx.y * 64u;
+    if (m0 >= rows || rb * 128u >= n) return;
+    const uint32_t nb = (rows - m0 < 64u) ? (rows - m0) : 64u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint16_t sm_lut[2048];
+    __shared__ Tfq5PrefillFp16SmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut[i] = lut_fp16[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + __ldg(&rowblk_word_offs[rb]);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    const uint32_t r2 = static_cast<uint32_t>(__ldg(&rowblk_rates[rb]));
+    TFQ5_DEV_SWITCH_RATE(r2, tfq5_prefill_fp16_body<R__, OUT_BF16>(
+        W_rb, sc_row, sm_lut, X_rot, sv, OUT, sm_buf, rb, m0, nb, k, ldo, row_off
+    ));
+}
+
+// ============================================================================
+// 6. Ada/Hopper/Blackwell (sm_89/sm_90/sm_120/sm_121) FP8 Tensor Core Prefill
+//    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
+// ============================================================================
+union Tfq5PrefillFp8SmBuf {
+    uint32_t a[64 * 36];
+    float    out[32 * 128];
+};
+
+template <int RATE_X2, bool OUT_BF16>
+__device__ __forceinline__ void tfq5_prefill_fp8_body(
+    const uint32_t* __restrict__ W_rb,
+    const __half* __restrict__ sc_row,
+    const uint8_t* __restrict__ sm_lut8,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    float* sm_x_scale,
+    Tfq5PrefillFp8SmBuf& sm_buf,
+    uint32_t rb, uint32_t m0, uint32_t nb,
+    uint32_t k, uint32_t ldo, uint32_t row_off
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    const uint32_t r0 = rb * 128u;
     const uint32_t n_bc = k >> 7;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint32_t g = lane >> 2, t = lane & 3u;
-
-    __shared__ uint8_t sm_lut8[2048];
-    __shared__ float   sm_x_scale[64];
-    __shared__ union {
-        uint32_t a[64 * 36]; // 64 rows x 36 u32 (32 used + 4 pad = bank-conflict-free)
-        float    out[32 * 128];
-    } sm_buf;
-
-    for (uint32_t i = tid; i < 2048u; i += 256u) sm_lut8[i] = lut_e4m3[i];
-    __syncthreads();
-
-    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
-    const uint64_t blk_row_base = static_cast<uint64_t>(rb) * n_bc;
 
     float acc[4][8];
     #pragma unroll
@@ -711,11 +845,10 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
         for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
     }
 
-    const uint32_t row_l = tid >> 2; // 0..63 (4 threads per activation row)
-    const uint32_t sub   = tid & 3u; // 0..3  (each owns 32 cols = 2 x 16-col tiles)
+    const uint32_t row_l = tid >> 2;
+    const uint32_t sub   = tid & 3u;
 
     for (uint32_t bc = 0u; bc < n_bc; ++bc) {
-        // Stage 64x128 X_rot -> dynamic per-(row, 128-col) e4m3fn with perm16 packing
         float v[32];
         float amax = 0.0f;
         if (row_l < nb) {
@@ -772,13 +905,13 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
             for (int i = 0; i < 8; ++i) b0[ms][i] = 0.0f;
         }
 
-        const uint64_t blk_w = (blk_row_base + bc) * (64ull * TW);
+        const uint64_t blk_w = static_cast<uint64_t>(bc) * (64ull * TW);
         #pragma unroll
         for (uint32_t tc_pair = 0u; tc_pair < 4u; ++tc_pair) {
             const uint32_t tc0 = tc_pair * 2u;
             const uint32_t tc1 = tc0 + 1u;
-            const uint32_t* w0 = W + blk_w + static_cast<uint64_t>(8u * tc0 + warp) * TW;
-            const uint32_t* w1 = W + blk_w + static_cast<uint64_t>(8u * tc1 + warp) * TW;
+            const uint32_t* w0 = W_rb + blk_w + static_cast<uint64_t>(8u * tc0 + warp) * TW;
+            const uint32_t* w1 = W_rb + blk_w + static_cast<uint64_t>(8u * tc1 + warp) * TW;
             uint32_t b0_lo, b1_lo, b0_hi, b1_hi;
             tfq5_decode_b_e4m3_pair<RATE_X2>(w0, w1, sm_lut8, lane, b0_lo, b1_lo, b0_hi, b1_hi);
             #pragma unroll
@@ -817,7 +950,6 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
         __syncthreads();
     }
 
-    // Two-pass 32-row fused FWHT-128 + sv epilogue
     const uint32_t r_lo = g, r_hi = g + 8u;
     const uint32_t c_lo = warp * 16u + (t << 1);
     const uint32_t c_hi = c_lo + 8u;
@@ -873,9 +1005,63 @@ __global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
         __syncthreads();
     }
 #else
-    (void)W; (void)scales; (void)lut_e4m3; (void)X_rot; (void)sv; (void)OUT;
-    (void)rows; (void)n; (void)k; (void)ldo; (void)row_off;
+    (void)W_rb; (void)sc_row; (void)sm_lut8; (void)X_rot; (void)sv; (void)OUT;
+    (void)sm_x_scale; (void)sm_buf; (void)rb; (void)m0; (void)nb; (void)k; (void)ldo; (void)row_off;
 #endif
+}
+
+template <int RATE_X2, bool OUT_BF16>
+__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_kernel(
+    const uint32_t* __restrict__ W,
+    const __half* __restrict__ scales,
+    const uint8_t* __restrict__ lut_e4m3,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t row_off = 0u
+) {
+    constexpr uint32_t TW = 4u * static_cast<uint32_t>(RATE_X2);
+    const uint32_t rb = blockIdx.x, m0 = blockIdx.y * 64u;
+    if (m0 >= rows || rb * 128u >= n) return;
+    const uint32_t nb = (rows - m0 < 64u) ? (rows - m0) : 64u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint8_t sm_lut8[2048];
+    __shared__ float   sm_x_scale[64];
+    __shared__ Tfq5PrefillFp8SmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut8[i] = lut_e4m3[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + static_cast<uint64_t>(rb) * n_bc * (64ull * TW);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    tfq5_prefill_fp8_body<RATE_X2, OUT_BF16>(W_rb, sc_row, sm_lut8, X_rot, sv, OUT, sm_x_scale, sm_buf, rb, m0, nb, k, ldo, row_off);
+}
+
+template <bool OUT_BF16>
+__global__ __launch_bounds__(256, 2) void tfq5_prefill_fp8_mixed_kernel(
+    const uint32_t* __restrict__ W,
+    const __half* __restrict__ scales,
+    const uint8_t* __restrict__ lut_e4m3,
+    const uint8_t* __restrict__ rowblk_rates,
+    const uint64_t* __restrict__ rowblk_word_offs,
+    const __half* __restrict__ X_rot,
+    const __half* __restrict__ sv,
+    void* __restrict__ OUT,
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t ldo, uint32_t row_off = 0u
+) {
+    const uint32_t rb = blockIdx.x, m0 = blockIdx.y * 64u;
+    if (m0 >= rows || rb * 128u >= n) return;
+    const uint32_t nb = (rows - m0 < 64u) ? (rows - m0) : 64u;
+    const uint32_t n_bc = k >> 7;
+    __shared__ uint8_t sm_lut8[2048];
+    __shared__ float   sm_x_scale[64];
+    __shared__ Tfq5PrefillFp8SmBuf sm_buf;
+    for (uint32_t i = threadIdx.x; i < 2048u; i += 256u) sm_lut8[i] = lut_e4m3[i];
+    __syncthreads();
+    const uint32_t* W_rb = W + __ldg(&rowblk_word_offs[rb]);
+    const __half* sc_row = scales + static_cast<uint64_t>(rb) * n_bc;
+    const uint32_t r2 = static_cast<uint32_t>(__ldg(&rowblk_rates[rb]));
+    TFQ5_DEV_SWITCH_RATE(r2, tfq5_prefill_fp8_body<R__, OUT_BF16>(
+        W_rb, sc_row, sm_lut8, X_rot, sv, OUT, sm_x_scale, sm_buf, rb, m0, nb, k, ldo, row_off
+    ));
 }
 
 // ============================================================================
@@ -1244,6 +1430,120 @@ inline cudaError_t launch_dense_bf16(
     }
 }
 
+inline cudaError_t launch_dense_mixed_rowblk(
+    const uint32_t* W, const __half* scales, const uint16_t* lut_fp16, const uint8_t* lut_e4m3,
+    const __half* su, const __half* sv,
+    const uint8_t* rowblk_rates, const uint64_t* rowblk_word_offs,
+    const __half* X, float* Y, __half* xrot_buf, float* yr_buf, size_t max_yr_elems,
+    uint32_t rows, uint32_t n, uint32_t k,
+    uint32_t ldx, uint32_t ldo,
+    bool use_fp8_prefill = false,
+    uint32_t row_off = 0u, uint32_t k_off = 0u, cudaStream_t stream = nullptr
+) {
+    if (rows == 0u || n == 0u || k == 0u) return cudaSuccess;
+    if ((n & 127u) || (k & 127u) || (row_off & 127u) || (k_off & 127u) || ldx < k || ldo < n ||
+        rowblk_rates == nullptr || rowblk_word_offs == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t gy = (rows < 65535u) ? rows : 65535u;
+    tfq5_fwht_x_f16_kernel<<<dim3(k >> 7, gy, 1u), 32, 0, stream>>>(X, su, xrot_buf, rows, k, ldx, k_off);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    if (rows == 1u) {
+        uint32_t ks = choose_ksplit(n, k);
+        if (ks > 1u && (yr_buf == nullptr || max_yr_elems < static_cast<size_t>(n) * ks)) ks = 1u;
+        void* dst = (ks == 1u) ? reinterpret_cast<void*>(Y) : reinterpret_cast<void*>(yr_buf);
+        tfq5_decode_mv1_sk_mixed_kernel<false><<<dim3(n >> 7, ks, 1u), 256, 0, stream>>>(
+            W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, dst, n, k, ldo, ks, row_off
+        );
+        if (ks > 1u) {
+            tfq5_fwht_y_kernel<false><<<dim3(n >> 7, 1u, 1u), 32, 0, stream>>>(yr_buf, sv, Y, 1u, n, ldo, ks, row_off);
+        }
+        return cudaGetLastError();
+    }
+    if (rows <= 16u) {
+        uint32_t ks = choose_ksplit(n, k);
+        if (ks > 1u && (yr_buf == nullptr || max_yr_elems < static_cast<size_t>(rows) * n * ks)) ks = 1u;
+        void* dst = (ks == 1u) ? reinterpret_cast<void*>(Y) : reinterpret_cast<void*>(yr_buf);
+        tfq5_decode_mma_sk_mixed_kernel<false><<<dim3(n >> 7, ks, (rows + 15u) >> 4), 256, 0, stream>>>(
+            W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, dst, rows, n, k, ldo, ks, row_off
+        );
+        if (ks > 1u) {
+            tfq5_fwht_y_kernel<false><<<dim3(n >> 7, gy, 1u), 32, 0, stream>>>(yr_buf, sv, Y, rows, n, ldo, ks, row_off);
+        }
+        return cudaGetLastError();
+    }
+    if (use_fp8_prefill && lut_e4m3 != nullptr) {
+        tfq5_prefill_fp8_mixed_kernel<false><<<dim3(n >> 7, (rows + 63u) >> 6, 1u), 256, 0, stream>>>(
+            W, scales, lut_e4m3, rowblk_rates, rowblk_word_offs, xrot_buf, sv, Y, rows, n, k, ldo, row_off
+        );
+        return cudaGetLastError();
+    }
+    tfq5_prefill_fp16_mixed_kernel<false><<<dim3(n >> 7, (rows + 63u) >> 6, 1u), 256, 0, stream>>>(
+        W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, Y, rows, n, k, ldo, row_off
+    );
+    return cudaGetLastError();
+}
+
+inline cudaError_t launch_dense_bf16_mixed_rowblk(
+    const uint32_t* W, const __half* scales, const uint16_t* lut_fp16, const uint8_t* lut_e4m3,
+    const __half* su, const __half* sv,
+    const uint8_t* rowblk_rates, const uint64_t* rowblk_word_offs,
+    const uint16_t* X, void* Y, __half* xrot_buf, float* yr_buf, size_t max_yr_elems,
+    uint32_t rows, uint32_t n, uint32_t k,
+    uint32_t ldx, uint32_t ldo,
+    bool out_f32 = false, bool use_fp8_prefill = false,
+    uint32_t row_off = 0u, uint32_t k_off = 0u, cudaStream_t stream = nullptr
+) {
+    if (rows == 0u || n == 0u || k == 0u) return cudaSuccess;
+    if ((n & 127u) || (k & 127u) || (row_off & 127u) || (k_off & 127u) || ldx < k || ldo < n ||
+        rowblk_rates == nullptr || rowblk_word_offs == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t gy = (rows < 65535u) ? rows : 65535u;
+    tfq5_fwht_x_bf16_kernel<<<dim3(k >> 7, gy, 1u), 32, 0, stream>>>(X, su, xrot_buf, rows, k, ldx, k_off);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    auto dispatch = [&](auto out_bf16_tag) -> cudaError_t {
+        constexpr bool OB = decltype(out_bf16_tag)::value;
+        if (rows == 1u) {
+            uint32_t ks = choose_ksplit(n, k);
+            if (ks > 1u && (yr_buf == nullptr || max_yr_elems < static_cast<size_t>(n) * ks)) ks = 1u;
+            void* dst = (ks == 1u) ? Y : reinterpret_cast<void*>(yr_buf);
+            tfq5_decode_mv1_sk_mixed_kernel<OB><<<dim3(n >> 7, ks, 1u), 256, 0, stream>>>(
+                W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, dst, n, k, ldo, ks, row_off
+            );
+            if (ks > 1u) {
+                tfq5_fwht_y_kernel<OB><<<dim3(n >> 7, 1u, 1u), 32, 0, stream>>>(yr_buf, sv, Y, 1u, n, ldo, ks, row_off);
+            }
+            return cudaGetLastError();
+        }
+        if (rows <= 16u) {
+            uint32_t ks = choose_ksplit(n, k);
+            if (ks > 1u && (yr_buf == nullptr || max_yr_elems < static_cast<size_t>(rows) * n * ks)) ks = 1u;
+            void* dst = (ks == 1u) ? Y : reinterpret_cast<void*>(yr_buf);
+            tfq5_decode_mma_sk_mixed_kernel<OB><<<dim3(n >> 7, ks, (rows + 15u) >> 4), 256, 0, stream>>>(
+                W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, dst, rows, n, k, ldo, ks, row_off
+            );
+            if (ks > 1u) {
+                tfq5_fwht_y_kernel<OB><<<dim3(n >> 7, gy, 1u), 32, 0, stream>>>(yr_buf, sv, Y, rows, n, ldo, ks, row_off);
+            }
+            return cudaGetLastError();
+        }
+        if (use_fp8_prefill && lut_e4m3 != nullptr) {
+            tfq5_prefill_fp8_mixed_kernel<OB><<<dim3(n >> 7, (rows + 63u) >> 6, 1u), 256, 0, stream>>>(
+                W, scales, lut_e4m3, rowblk_rates, rowblk_word_offs, xrot_buf, sv, Y, rows, n, k, ldo, row_off
+            );
+            return cudaGetLastError();
+        }
+        tfq5_prefill_fp16_mixed_kernel<OB><<<dim3(n >> 7, (rows + 63u) >> 6, 1u), 256, 0, stream>>>(
+            W, scales, lut_fp16, rowblk_rates, rowblk_word_offs, xrot_buf, sv, Y, rows, n, k, ldo, row_off
+        );
+        return cudaGetLastError();
+    };
+    return out_f32 ? dispatch(std::false_type{}) : dispatch(std::true_type{});
+}
+
 inline cudaError_t launch_moe_f16(
     const uint32_t* W, const __half* scales, const __half* su_sv,
     const Tfq5ExpertMeta* metas, const uint16_t* lut_fp16,
@@ -1272,5 +1572,6 @@ inline cudaError_t launch_moe_f16(
 }
 
 #undef TFQ5_SWITCH_RATE
+#undef TFQ5_DEV_SWITCH_RATE
 
 } // namespace tfq5_cuda

@@ -22,7 +22,7 @@ import math
 import os
 import struct
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -369,6 +369,119 @@ def dequantize_tfq5_matrix(
                 for tr8 in range(8):
                     t_off = blk_off + (8 * tc8 + tr8) * tw
                     tile = decode_tile_fp16(words[t_off : t_off + tw], rate_x2, lut_u16)
+                    Q_blk[16 * tr8 : 16 * (tr8 + 1), 16 * tc8 : 16 * (tc8 + 1)] = tile
+            Q_blk *= scales[br, bc]
+            W[128 * br : 128 * (br + 1), 128 * bc : 128 * (bc + 1)] = fwht128_2d(Q_blk)
+
+    if sv_fp16 is not None:
+        W *= sv_fp16.astype(np.float64)[:, None]
+    if su_fp16 is not None:
+        W *= su_fp16.astype(np.float64)[None, :]
+    return W.astype(np.float32)
+
+
+def rowblk_meta_bytes(nbr: int) -> int:
+    """Exact byte length of the locked FLAG_PER_ROWBLK_RATE block_meta record for `nbr` row-blocks."""
+    if nbr <= 0:
+        raise ValueError(f"nbr must be positive, got {nbr}")
+    padded = (nbr + 7) & ~7
+    return padded + (nbr + 1) * 8
+
+
+def pack_rowblk_meta(rowblk_rates: Sequence[int] | np.ndarray, nbc: int) -> Tuple[bytes, int]:
+    """Pack `(rowblk_rates[nbr], zero_pad, rowblk_word_offs[nbr+1])` -> `(bytes, total_words)`."""
+    rates = [int(r) for r in np.asarray(rowblk_rates).reshape(-1).tolist()]
+    nbr = len(rates)
+    if nbr <= 0 or nbc <= 0:
+        raise ValueError(f"Invalid nbr={nbr}, nbc={nbc}")
+    for r in rates:
+        if r not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid rowblk rate_x2={r}, expected one of {TFQ5_VALID_RATES_X2}")
+    pad = (8 - (nbr & 7)) & 7
+    offs: List[int] = [0]
+    cur = 0
+    for r in rates:
+        cur += nbc * 256 * r
+        offs.append(cur)
+    payload = bytes(rates) + bytes(pad) + struct.pack(f"<{nbr + 1}Q", *offs)
+    assert len(payload) == rowblk_meta_bytes(nbr)
+    return payload, cur
+
+
+def parse_rowblk_meta(
+    buf: bytes | memoryview,
+    nbr: int,
+    nbc: int,
+    expected_word_count: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Parse and strictly validate a FLAG_PER_ROWBLK_RATE block_meta record."""
+    need = rowblk_meta_bytes(nbr)
+    if len(buf) < need:
+        raise ValueError(f"Truncated rowblk_meta: {len(buf)} < {need}")
+    pad = (8 - (nbr & 7)) & 7
+    mv = memoryview(buf)
+    if pad and any(b != 0 for b in mv[nbr : nbr + pad]):
+        raise ValueError("Non-zero padding byte in rowblk_meta")
+    rates = np.frombuffer(mv[:nbr], dtype=np.uint8).copy()
+    offs = np.frombuffer(mv[nbr + pad : need], dtype="<u8").copy()
+    if int(offs[0]) != 0:
+        raise ValueError(f"rowblk_word_offs[0] must be 0, got {int(offs[0])}")
+    cur = 0
+    for br in range(nbr):
+        r = int(rates[br])
+        if r not in TFQ5_VALID_RATES_X2:
+            raise ValueError(f"Invalid rowblk_rates[{br}]={r}")
+        if int(offs[br]) != cur:
+            raise ValueError(f"rowblk_word_offs[{br}]={int(offs[br])} != expected {cur}")
+        cur += nbc * 256 * r
+        if int(offs[br + 1]) != cur:
+            raise ValueError(f"rowblk_word_offs[{br + 1}]={int(offs[br + 1])} != expected {cur}")
+    if expected_word_count is not None and cur != int(expected_word_count):
+        raise ValueError(f"rowblk_word_offs[{nbr}]={cur} != expected word_count={expected_word_count}")
+    return rates, offs
+
+
+def dequantize_tfq5_matrix_mixed(
+    words: np.ndarray,
+    scales_fp16: np.ndarray,
+    R: int,
+    C: int,
+    rowblk_rates: Sequence[int] | np.ndarray,
+    lut_u16: np.ndarray,
+    su_fp16: Optional[np.ndarray] = None,
+    sv_fp16: Optional[np.ndarray] = None,
+    rowblk_word_offs: Optional[Sequence[int] | np.ndarray] = None,
+) -> np.ndarray:
+    """Exact CPU reference dequantization of a FLAG_PER_ROWBLK_RATE `[R, C]` TFQ5 tensor."""
+    assert R % 128 == 0 and C % 128 == 0
+    nbr, nbc = R // 128, C // 128
+    rates = [int(r) for r in np.asarray(rowblk_rates).reshape(-1).tolist()]
+    if len(rates) != nbr:
+        raise ValueError(f"rowblk_rates length {len(rates)} != R/128 ({nbr})")
+    offs = [0]
+    for r in rates:
+        rate_params(r)
+        offs.append(offs[-1] + nbc * 256 * r)
+    if rowblk_word_offs is not None:
+        given = [int(x) for x in np.asarray(rowblk_word_offs).reshape(-1).tolist()]
+        if given != offs:
+            raise ValueError(f"rowblk_word_offs mismatch: got {given}, expected {offs}")
+    assert words.size == offs[-1], f"words.size={words.size} != expected {offs[-1]}"
+    assert scales_fp16.size == nbr * nbc
+    scales = scales_fp16.reshape(nbr, nbc).astype(np.float64)
+
+    W = np.empty((R, C), dtype=np.float64)
+    for br in range(nbr):
+        r2 = rates[br]
+        _, _, tw = rate_params(r2)
+        rb_off = offs[br]
+        for bc in range(nbc):
+            blk_off = rb_off + bc * 64 * tw
+            Q_blk = np.empty((128, 128), dtype=np.float64)
+            for tc8 in range(8):
+                for tr8 in range(8):
+                    t_off = blk_off + (8 * tc8 + tr8) * tw
+                    tile = decode_tile_fp16(words[t_off : t_off + tw], r2, lut_u16)
                     Q_blk[16 * tr8 : 16 * (tr8 + 1), 16 * tc8 : 16 * (tc8 + 1)] = tile
             Q_blk *= scales[br, bc]
             W[128 * br : 128 * (br + 1), 128 * bc : 128 * (bc + 1)] = fwht128_2d(Q_blk)

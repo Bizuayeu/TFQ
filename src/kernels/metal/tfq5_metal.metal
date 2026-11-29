@@ -5,11 +5,13 @@ using namespace metal;
 
 // ============================================================================
 // Standalone Apple Silicon Metal TFQ5 (1.5..5.0 bpw Weyl-Golden-Angle Trellis)
-// Inference & Prefill Kernel Library
+// Inference & Prefill Kernel Library (v4.1 — Uniform + Mixed-Rowblk)
 //
 // Features:
 //   - lut_fp16[2048] (4 KiB) in constant address space (zero TG memory cost!)
 //   - All 8 rates: rate_x2 in {3, 4, 5, 6, 7, 8, 9, 10} (1.5..5.0 bpw)
+//   - Per-128-row-block mixed widths (FLAG_PER_ROWBLK_RATE):
+//       tfq5_decode_mixed & tfq5_prefill_mixed (zero warp divergence!)
 //   - Fused optional su[K] in input FWHT-128 & sv[N] in output FWHT-128
 //   - Split-K Decode (rows=1..8) saturating all 40 M5 Max / 80 M5 Ultra cores
 //     even on short-R projections like down_proj (fuses epilogue when ksplit==1)
@@ -26,6 +28,16 @@ struct MetalTfq5Params {
     uint has_sv;
     uint row_off;
     uint k_off;
+};
+
+union Tfq5PrefillSmBuf {
+    half  a[64 * 128];
+    float out[32 * 128];
+};
+
+union Tfq5PrefillSmB {
+    half  h[16 * 16];
+    float f[8 * 16];
 };
 
 inline void tfq5_fwht128_simd4(thread float4& v, ushort lane) {
@@ -128,29 +140,24 @@ inline void tfq5_decode_lane8(
 }
 
 // ============================================================================
-// 3. Split-K Decode Kernel (rows = 1..8, all 8 rates 1.5..5.0 bpw)
-//    grid = (N / 128, ksplit, ceil(rows / 8)), tg = 256 (8 simdgroups).
-//    - When ksplit == 1: fuses FWHT-128 + sv epilogue and writes directly to OUT.
-//    - When ksplit > 1:  writes FP32 rotated partials to OUT (= YR) for tfq5_fwht_y.
+// 3. Split-K Decode Core (shared by uniform tfq5_decode_sk_r* & tfq5_decode_mixed)
+//    `W_rb` points directly to the first word of row-block `rb`.
 // ============================================================================
 template <uint RATE_X2>
-kernel void tfq5_decode_sk_impl(
-    const device uint* W         [[buffer(0)]],
-    const device half* scales    [[buffer(1)]],
-    constant half* lut_fp16      [[buffer(2)]],
-    const device half* X_rot     [[buffer(3)]],
-    device float* OUT            [[buffer(4)]],
-    const device half* sv        [[buffer(5)]],
-    constant MetalTfq5Params& P  [[buffer(6)]],
-    uint3 gid                    [[threadgroup_position_in_grid]],
-    ushort tid                   [[thread_index_in_threadgroup]],
-    ushort sg                    [[simdgroup_index_in_threadgroup]],
-    ushort lane                  [[thread_index_in_simdgroup]]
+inline void tfq5_decode_sk_body(
+    const device uint* W_rb,
+    const device half* sc_row,
+    constant half* lut_fp16,
+    const device half* X_rot,
+    device float* OUT,
+    const device half* sv,
+    constant MetalTfq5Params& P,
+    threadgroup half* sm_x,
+    threadgroup float* sm_out,
+    uint rb, uint kp, uint m0, uint nb,
+    ushort tid, ushort sg, ushort lane
 ) {
     constexpr uint TW = 4u * RATE_X2;
-    uint rb = gid.x, kp = gid.y, m0 = gid.z * 8u;
-    if (m0 >= P.rows || rb * 128u >= P.n) return;
-    uint nb = min(8u, P.rows - m0);
     uint n_bc = P.k >> 7;
     uint chunk = (n_bc + P.ksplit - 1u) / P.ksplit;
     uint bc0 = kp * chunk;
@@ -158,13 +165,6 @@ kernel void tfq5_decode_sk_impl(
 
     uint g = uint(lane) >> 2;        // 0..7 -> out_r % 8
     uint t = (uint(lane) & 3u) << 1; // 0, 2, 4, 6 -> in_c pair
-
-    // 2 KiB X_rot tile + 4 KiB fused output epilogue (zero LUT TG cost!) = 6 KiB total!
-    threadgroup half  sm_x[8 * 128];
-    threadgroup float sm_out[8 * 128];
-
-    const device half* sc_row = scales + ulong(rb) * n_bc;
-    ulong blk_row_base = ulong(rb) * n_bc;
 
     if (nb == 1u) {
         float acc_lo = 0.0f, acc_hi = 0.0f;
@@ -174,10 +174,10 @@ kernel void tfq5_decode_sk_impl(
                     *reinterpret_cast<const device half4*>(X_rot + ulong(m0) * P.k + bc * 128u + uint(tid) * 4u);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            ulong blk_w = (blk_row_base + bc) * (64ul * TW);
+            ulong blk_w = ulong(bc) * (64ul * TW);
             float blk_lo = 0.0f, blk_hi = 0.0f;
             TF_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
-                const device uint* tw_ptr = W + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
+                const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
                 half wv[8];
                 tfq5_decode_lane8<RATE_X2>(tw_ptr, lut_fp16, lane, wv);
                 const threadgroup half* xp = sm_x + tc8 * 16u + t;
@@ -206,7 +206,6 @@ kernel void tfq5_decode_sk_impl(
             }
         }
     } else {
-        // Register-resident 4-row sub-batches reusing decoded weights across up to 4 rows
         for (uint m_base = 0u; m_base < nb; m_base += 4u) {
             uint rem = min(4u, nb - m_base);
             float alo0 = 0.0f, ahi0 = 0.0f;
@@ -221,13 +220,13 @@ kernel void tfq5_decode_sk_impl(
                         *reinterpret_cast<const device half4*>(X_rot + ulong(m0 + m_base + rl) * P.k + bc * 128u + cl);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                ulong blk_w = (blk_row_base + bc) * (64ul * TW);
+                ulong blk_w = ulong(bc) * (64ul * TW);
                 float blo0 = 0.0f, bhi0 = 0.0f;
                 float blo1 = 0.0f, bhi1 = 0.0f;
                 float blo2 = 0.0f, bhi2 = 0.0f;
                 float blo3 = 0.0f, bhi3 = 0.0f;
                 TF_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
-                    const device uint* tw_ptr = W + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
+                    const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
                     half wv[8];
                     tfq5_decode_lane8<RATE_X2>(tw_ptr, lut_fp16, lane, wv);
                     float w0 = float(wv[0]), w1 = float(wv[1]), w2 = float(wv[2]), w3 = float(wv[3]);
@@ -308,15 +307,8 @@ kernel void tfq5_decode_sk_impl(
     }
 }
 
-// ============================================================================
-// 4. BM=64, BN=128 simdgroup_matrix Prefill Kernel + Fused FWHT-128 & sv
-//    grid = (N / 128, ceil(rows / 64), 1), tg = 256 (8 simdgroups = 128 N-rows).
-//    - 20 KiB total threadgroup memory (16 KiB A/epilogue union + 4 KiB B scratch)
-//    - Register-resident FP32 accumulators float4 acc[8] (zero TG acc traffic!)
-//    - 32 simdgroup_multiply_accumulate ops per 16x16 decoded weight tile!
-// ============================================================================
 template <uint RATE_X2>
-kernel void tfq5_prefill_impl(
+kernel void tfq5_decode_sk_impl(
     const device uint* W         [[buffer(0)]],
     const device half* scales    [[buffer(1)]],
     constant half* lut_fp16      [[buffer(2)]],
@@ -324,25 +316,85 @@ kernel void tfq5_prefill_impl(
     device float* OUT            [[buffer(4)]],
     const device half* sv        [[buffer(5)]],
     constant MetalTfq5Params& P  [[buffer(6)]],
-    uint2 gid                    [[threadgroup_position_in_grid]],
+    uint3 gid                    [[threadgroup_position_in_grid]],
     ushort tid                   [[thread_index_in_threadgroup]],
     ushort sg                    [[simdgroup_index_in_threadgroup]],
     ushort lane                  [[thread_index_in_simdgroup]]
 ) {
     constexpr uint TW = 4u * RATE_X2;
-    uint rb = gid.x, r0 = rb * 128u, m0 = gid.y * 64u;
-    if (m0 >= P.rows || r0 >= P.n) return;
-    uint nb = min(64u, P.rows - m0);
+    uint rb = gid.x, kp = gid.y, m0 = gid.z * 8u;
+    if (m0 >= P.rows || rb * 128u >= P.n) return;
+    uint nb = min(8u, P.rows - m0);
     uint n_bc = P.k >> 7;
+    threadgroup half  sm_x[8 * 128];
+    threadgroup float sm_out[8 * 128];
+    const device uint* W_rb = W + ulong(rb) * n_bc * (64ul * TW);
+    const device half* sc_row = scales + ulong(rb) * n_bc;
+    tfq5_decode_sk_body<RATE_X2>(W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane);
+}
 
-    threadgroup union { half a[64 * 128]; float out[32 * 128]; } sm_buf;
-    threadgroup union { half h[16 * 16];  float f[8 * 16]; }     sm_b[8];
+// Per-128-row-block mixed-rate Split-K Decode (FLAG_PER_ROWBLK_RATE)
+// Each TG reads rowblk_rates[rb] & rowblk_word_offs[rb] once -> zero warp divergence!
+kernel void tfq5_decode_mixed(
+    const device uint* W              [[buffer(0)]],
+    const device half* scales         [[buffer(1)]],
+    constant half* lut_fp16           [[buffer(2)]],
+    const device half* X_rot          [[buffer(3)]],
+    device float* OUT                 [[buffer(4)]],
+    const device half* sv             [[buffer(5)]],
+    const device uchar* rowblk_rates  [[buffer(6)]],
+    const device ulong* rowblk_woffs  [[buffer(7)]],
+    constant MetalTfq5Params& P       [[buffer(8)]],
+    uint3 gid                         [[threadgroup_position_in_grid]],
+    ushort tid                        [[thread_index_in_threadgroup]],
+    ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    uint rb = gid.x, kp = gid.y, m0 = gid.z * 8u;
+    if (m0 >= P.rows || rb * 128u >= P.n) return;
+    uint nb = min(8u, P.rows - m0);
+    uint n_bc = P.k >> 7;
+    threadgroup half  sm_x[8 * 128];
+    threadgroup float sm_out[8 * 128];
+    const device uint* W_rb = W + rowblk_woffs[rb];
+    const device half* sc_row = scales + ulong(rb) * n_bc;
+    uint r2 = uint(rowblk_rates[rb]);
+    switch (r2) {
+        case 3u:  tfq5_decode_sk_body<3u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 4u:  tfq5_decode_sk_body<4u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 5u:  tfq5_decode_sk_body<5u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 6u:  tfq5_decode_sk_body<6u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 7u:  tfq5_decode_sk_body<7u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 8u:  tfq5_decode_sk_body<8u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        case 9u:  tfq5_decode_sk_body<9u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+        default:  tfq5_decode_sk_body<10u>(W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_x, sm_out, rb, kp, m0, nb, tid, sg, lane); break;
+    }
+}
+
+// ============================================================================
+// 4. BM=64, BN=128 simdgroup_matrix Prefill Core + Fused FWHT-128 & sv
+//    Shared by uniform tfq5_prefill_r* & tfq5_prefill_mixed.
+// ============================================================================
+template <uint RATE_X2>
+inline void tfq5_prefill_body(
+    const device uint* W_rb,
+    const device half* sc_row,
+    constant half* lut_fp16,
+    const device half* X_rot,
+    device float* OUT,
+    const device half* sv,
+    constant MetalTfq5Params& P,
+    threadgroup Tfq5PrefillSmBuf& sm_buf,
+    threadgroup Tfq5PrefillSmB* sm_b,
+    uint rb, uint m0, uint nb,
+    ushort tid, ushort sg, ushort lane
+) {
+    constexpr uint TW = 4u * RATE_X2;
+    uint r0 = rb * 128u;
+    uint n_bc = P.k >> 7;
 
     float4 acc[8];
     TF_UNROLL for (int m = 0; m < 8; ++m) acc[m] = float4(0.0f);
-
-    const device half* sc_row = scales + ulong(rb) * n_bc;
-    ulong blk_row_base = ulong(rb) * n_bc;
 
     uint out_r0 = uint(lane) >> 2;
     uint out_r1 = out_r0 + 8u;
@@ -351,7 +403,6 @@ kernel void tfq5_prefill_impl(
     uint c4  = (uint(lane) & 3u) << 2;
 
     for (uint bc = 0u; bc < n_bc; ++bc) {
-        // Cooperative load 64x128 X_rot tile (2048 half4 = 8 half4/thread)
         for (uint idx = uint(tid); idx < 2048u; idx += 256u) {
             uint rl = idx >> 5, cl = (idx & 31u) << 2;
             half4 v = (rl < nb) ? *reinterpret_cast<const device half4*>(X_rot + ulong(m0 + rl) * P.k + bc * 128u + cl) : half4(0.0h);
@@ -365,11 +416,11 @@ kernel void tfq5_prefill_impl(
             blk_acc[m][1] = simdgroup_float8x8(0.0f);
         }
 
-        ulong blk_w = (blk_row_base + bc) * (64ul * TW);
+        ulong blk_w = ulong(bc) * (64ul * TW);
         threadgroup half* sb = sm_b[sg].h;
 
         TF_UNROLL for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
-            const device uint* tw_ptr = W + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
+            const device uint* tw_ptr = W_rb + blk_w + ulong(8u * tc8 + uint(sg)) * TW;
             half wv[8];
             tfq5_decode_lane8<RATE_X2>(tw_ptr, lut_fp16, lane, wv);
 
@@ -419,7 +470,6 @@ kernel void tfq5_prefill_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Fused inverse FWHT-128 + sv epilogue in two 32-row passes over sm_buf.out
     uint rs = P.row_off + r0;
     for (uint pass = 0u; pass < 2u; ++pass) {
         uint m_base = pass * 32u;
@@ -450,6 +500,69 @@ kernel void tfq5_prefill_impl(
             OUT[base + lane + 96u] = v.w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <uint RATE_X2>
+kernel void tfq5_prefill_impl(
+    const device uint* W         [[buffer(0)]],
+    const device half* scales    [[buffer(1)]],
+    constant half* lut_fp16      [[buffer(2)]],
+    const device half* X_rot     [[buffer(3)]],
+    device float* OUT            [[buffer(4)]],
+    const device half* sv        [[buffer(5)]],
+    constant MetalTfq5Params& P  [[buffer(6)]],
+    uint2 gid                    [[threadgroup_position_in_grid]],
+    ushort tid                   [[thread_index_in_threadgroup]],
+    ushort sg                    [[simdgroup_index_in_threadgroup]],
+    ushort lane                  [[thread_index_in_simdgroup]]
+) {
+    constexpr uint TW = 4u * RATE_X2;
+    uint rb = gid.x, m0 = gid.y * 64u;
+    if (m0 >= P.rows || rb * 128u >= P.n) return;
+    uint nb = min(64u, P.rows - m0);
+    uint n_bc = P.k >> 7;
+    threadgroup Tfq5PrefillSmBuf sm_buf;
+    threadgroup Tfq5PrefillSmB   sm_b[8];
+    const device uint* W_rb = W + ulong(rb) * n_bc * (64ul * TW);
+    const device half* sc_row = scales + ulong(rb) * n_bc;
+    tfq5_prefill_body<RATE_X2>(W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane);
+}
+
+// Per-128-row-block mixed-rate Prefill (FLAG_PER_ROWBLK_RATE)
+kernel void tfq5_prefill_mixed(
+    const device uint* W              [[buffer(0)]],
+    const device half* scales         [[buffer(1)]],
+    constant half* lut_fp16           [[buffer(2)]],
+    const device half* X_rot          [[buffer(3)]],
+    device float* OUT                 [[buffer(4)]],
+    const device half* sv             [[buffer(5)]],
+    const device uchar* rowblk_rates  [[buffer(6)]],
+    const device ulong* rowblk_woffs  [[buffer(7)]],
+    constant MetalTfq5Params& P       [[buffer(8)]],
+    uint2 gid                         [[threadgroup_position_in_grid]],
+    ushort tid                        [[thread_index_in_threadgroup]],
+    ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    uint rb = gid.x, m0 = gid.y * 64u;
+    if (m0 >= P.rows || rb * 128u >= P.n) return;
+    uint nb = min(64u, P.rows - m0);
+    uint n_bc = P.k >> 7;
+    threadgroup Tfq5PrefillSmBuf sm_buf;
+    threadgroup Tfq5PrefillSmB   sm_b[8];
+    const device uint* W_rb = W + rowblk_woffs[rb];
+    const device half* sc_row = scales + ulong(rb) * n_bc;
+    uint r2 = uint(rowblk_rates[rb]);
+    switch (r2) {
+        case 3u:  tfq5_prefill_body<3u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 4u:  tfq5_prefill_body<4u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 5u:  tfq5_prefill_body<5u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 6u:  tfq5_prefill_body<6u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 7u:  tfq5_prefill_body<7u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 8u:  tfq5_prefill_body<8u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        case 9u:  tfq5_prefill_body<9u> (W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
+        default:  tfq5_prefill_body<10u>(W_rb, sc_row, lut_fp16, X_rot, OUT, sv, P, sm_buf, sm_b, rb, m0, nb, tid, sg, lane); break;
     }
 }
 
