@@ -324,7 +324,7 @@ def test_inspector_header_checks(inspect_bin: str, tmp: str) -> None:
 
 def test_cli_basics(tfq3_cli: str, model_dir: str) -> None:
     ver = run([tfq3_cli, "--version"])
-    assert "tfq3 4.1.0" in ver.stdout
+    assert "tfq3 4.1.1" in ver.stdout
     hlp = run([tfq3_cli, "--help"])
     assert "--bits" in hlp.stdout and "--target-gib" in hlp.stdout
     doc = run([tfq3_cli, "doctor"])

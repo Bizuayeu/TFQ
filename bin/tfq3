@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TFQ3_VERSION="4.1.0"
+TFQ3_VERSION="4.1.1"
 CLI_NAME="${TFQ_CLI_NAME:-tfq3}"
 
 usage() {
