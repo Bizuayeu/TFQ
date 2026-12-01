@@ -261,7 +261,7 @@ __device__ __forceinline__ void finalize_tile_pack(
 __device__ __forceinline__ void tfq5_viterbi_exact_core(
     __half* M0,
     __half* M1,
-    const float* lut_f32, // optional LDS-cached FP32 LUT[2048] (nullptr -> use global lut2048)
+    float* s_cost, // optional LDS cost table [2048] (precomputed wp*(xp-lut[i])^2 per step; nullptr -> compute inline)
     const float* __restrict__ tiles_in,
     const float* __restrict__ h_weights,
     const float* __restrict__ drift_in,
@@ -286,10 +286,18 @@ __device__ __forceinline__ void tfq5_viterbi_exact_core(
     const float drift = drift_in[tgid];
     const __half INF_H = __ushort_as_half((unsigned short)0x7C00u);
 
-    auto cb_val = [&](uint32_t s) -> float {
-        const uint32_t idx = (s * 0x61C88647u) >> 21;
-        return lut_f32 ? lut_f32[idx] : __half2float(TFQ5_LDG(&lut2048[idx]));
-    };
+    static constexpr uint32_t K_MUL1 = 0x61C88647u;
+    static constexpr uint32_t K_MUL2 = 0xC3910C8Eu; // 2 * K_MUL1 mod 2^32
+    static constexpr uint32_t K_MUL3 = 0x255992D5u; // 3 * K_MUL1 mod 2^32
+
+    // Cache this thread's slice of lut2048 in registers (2 floats @ 1024 threads, 4 @ 512, 8 @ 256)
+    float r_lut[8];
+    if (s_cost != nullptr) {
+        uint32_t ri = 0u;
+        for (uint32_t i = tid; i < 2048u; i += nthreads) {
+            r_lut[ri++] = __half2float(TFQ5_LDG(&lut2048[i]));
+        }
+    }
 
     const float* x = tiles_in + (uint64_t)tgid * 256ull;
     const float* hw = use_hweight ? (h_weights + (uint64_t)tgid * 256ull) : nullptr;
@@ -312,47 +320,101 @@ __device__ __forceinline__ void tfq5_viterbi_exact_core(
         __half* dst = flip ? M0 : M1;
         uint8_t* bpp = bp_base + (uint64_t)p * bps;
 
+        if (s_cost != nullptr) {
+            uint32_t ri = 0u;
+            for (uint32_t i = tid; i < 2048u; i += nthreads) {
+                const float d = xp - r_lut[ri++];
+                s_cost[i] = wp * (d * d);
+            }
+            __syncthreads();
+        }
+
         if (kp >= 2u) {
-            // 4-way rn-unrolled src reuse + branchless + coalesced half4/uchar4 (bit-identical to convert.metal!)
+            // 4-way rn-unrolled src reuse + additive Weyl hash (zero u32 mul in inner loop!)
+            // + precomputed LDS s_cost + branchless + coalesced half4/uchar4 (100% SHA-256 bit-identical!)
             const uint32_t Rn4 = Rn >> 2u;
             const uint32_t u_sh = sh - kp;
-            for (uint32_t k = tid; k < Rn4; k += nthreads) {
-                const uint32_t rn0 = k << 2u;
-                const uint32_t r_hi = rn0 >> kp;
-                float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-                uint8_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
-                for (uint32_t u = 0u; u < mn; ++u) {
-                    const float prev = __half2float(src[(u << u_sh) | r_hi]);
-                    const uint32_t s0 = (u << sh) | rn0;
-                    const float d0 = xp - cb_val(s0);      const float c0 = prev + wp * (d0 * d0);
-                    const float d1 = xp - cb_val(s0 + 1u); const float c1 = prev + wp * (d1 * d1);
-                    const float d2 = xp - cb_val(s0 + 2u); const float c2 = prev + wp * (d2 * d2);
-                    const float d3 = xp - cb_val(s0 + 3u); const float c3 = prev + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = (uint8_t)u; }
-                    if (c1 < b1) { b1 = c1; u1 = (uint8_t)u; }
-                    if (c2 < b2) { b2 = c2; u2 = (uint8_t)u; }
-                    if (c3 < b3) { b3 = c3; u3 = (uint8_t)u; }
+            const uint32_t h_step_u = K_MUL1 << sh;
+            if (s_cost != nullptr) {
+                for (uint32_t k = tid; k < Rn4; k += nthreads) {
+                    const uint32_t rn0 = k << 2u;
+                    const uint32_t r_hi = rn0 >> kp;
+                    uint32_t hb = rn0 * K_MUL1;
+                    float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+                    uint8_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+                    for (uint32_t u = 0u; u < mn; ++u) {
+                        const float prev = __half2float(src[(u << u_sh) | r_hi]);
+                        const float c0 = prev + s_cost[hb >> 21];
+                        const float c1 = prev + s_cost[(hb + K_MUL1) >> 21];
+                        const float c2 = prev + s_cost[(hb + K_MUL2) >> 21];
+                        const float c3 = prev + s_cost[(hb + K_MUL3) >> 21];
+                        if (c0 < b0) { b0 = c0; u0 = (uint8_t)u; }
+                        if (c1 < b1) { b1 = c1; u1 = (uint8_t)u; }
+                        if (c2 < b2) { b2 = c2; u2 = (uint8_t)u; }
+                        if (c3 < b3) { b3 = c3; u3 = (uint8_t)u; }
+                        hb += h_step_u;
+                    }
+                    const __half h0 = (b0 < 1e30f) ? __float2half_rn(fminf(fmaxf(b0 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h1 = (b1 < 1e30f) ? __float2half_rn(fminf(fmaxf(b1 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h2 = (b2 < 1e30f) ? __float2half_rn(fminf(fmaxf(b2 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h3 = (b3 < 1e30f) ? __float2half_rn(fminf(fmaxf(b3 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const uint32_t p01 = (uint32_t)__half_as_ushort(h0) | ((uint32_t)__half_as_ushort(h1) << 16);
+                    const uint32_t p23 = (uint32_t)__half_as_ushort(h2) | ((uint32_t)__half_as_ushort(h3) << 16);
+                    *reinterpret_cast<uint2*>(dst + rn0) = make_uint2(p01, p23);
+                    *reinterpret_cast<uchar4*>(bpp + rn0) = make_uchar4(u0, u1, u2, u3);
                 }
-                const __half h0 = (b0 < 1e30f) ? __float2half_rn(fminf(fmaxf(b0 - drift, -60000.0f), 60000.0f)) : INF_H;
-                const __half h1 = (b1 < 1e30f) ? __float2half_rn(fminf(fmaxf(b1 - drift, -60000.0f), 60000.0f)) : INF_H;
-                const __half h2 = (b2 < 1e30f) ? __float2half_rn(fminf(fmaxf(b2 - drift, -60000.0f), 60000.0f)) : INF_H;
-                const __half h3 = (b3 < 1e30f) ? __float2half_rn(fminf(fmaxf(b3 - drift, -60000.0f), 60000.0f)) : INF_H;
-                const uint32_t p01 = (uint32_t)__half_as_ushort(h0) | ((uint32_t)__half_as_ushort(h1) << 16);
-                const uint32_t p23 = (uint32_t)__half_as_ushort(h2) | ((uint32_t)__half_as_ushort(h3) << 16);
-                *reinterpret_cast<uint2*>(dst + rn0) = make_uint2(p01, p23);
-                *reinterpret_cast<uchar4*>(bpp + rn0) = make_uchar4(u0, u1, u2, u3);
+            } else {
+                for (uint32_t k = tid; k < Rn4; k += nthreads) {
+                    const uint32_t rn0 = k << 2u;
+                    const uint32_t r_hi = rn0 >> kp;
+                    uint32_t hb = rn0 * K_MUL1;
+                    float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+                    uint8_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+                    for (uint32_t u = 0u; u < mn; ++u) {
+                        const float prev = __half2float(src[(u << u_sh) | r_hi]);
+                        const float d0 = xp - __half2float(TFQ5_LDG(&lut2048[hb >> 21]));
+                        const float d1 = xp - __half2float(TFQ5_LDG(&lut2048[(hb + K_MUL1) >> 21]));
+                        const float d2 = xp - __half2float(TFQ5_LDG(&lut2048[(hb + K_MUL2) >> 21]));
+                        const float d3 = xp - __half2float(TFQ5_LDG(&lut2048[(hb + K_MUL3) >> 21]));
+                        const float c0 = prev + wp * (d0 * d0);
+                        const float c1 = prev + wp * (d1 * d1);
+                        const float c2 = prev + wp * (d2 * d2);
+                        const float c3 = prev + wp * (d3 * d3);
+                        if (c0 < b0) { b0 = c0; u0 = (uint8_t)u; }
+                        if (c1 < b1) { b1 = c1; u1 = (uint8_t)u; }
+                        if (c2 < b2) { b2 = c2; u2 = (uint8_t)u; }
+                        if (c3 < b3) { b3 = c3; u3 = (uint8_t)u; }
+                        hb += h_step_u;
+                    }
+                    const __half h0 = (b0 < 1e30f) ? __float2half_rn(fminf(fmaxf(b0 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h1 = (b1 < 1e30f) ? __float2half_rn(fminf(fmaxf(b1 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h2 = (b2 < 1e30f) ? __float2half_rn(fminf(fmaxf(b2 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const __half h3 = (b3 < 1e30f) ? __float2half_rn(fminf(fmaxf(b3 - drift, -60000.0f), 60000.0f)) : INF_H;
+                    const uint32_t p01 = (uint32_t)__half_as_ushort(h0) | ((uint32_t)__half_as_ushort(h1) << 16);
+                    const uint32_t p23 = (uint32_t)__half_as_ushort(h2) | ((uint32_t)__half_as_ushort(h3) << 16);
+                    *reinterpret_cast<uint2*>(dst + rn0) = make_uint2(p01, p23);
+                    *reinterpret_cast<uchar4*>(bpp + rn0) = make_uchar4(u0, u1, u2, u3);
+                }
             }
         } else {
+            const uint32_t h_step_u = K_MUL1 << sh;
             for (uint32_t rn = tid; rn < Rn; rn += nthreads) {
+                uint32_t hb = rn * K_MUL1;
                 float best = 1e38f;
                 uint8_t best_u = 0u;
                 for (uint32_t u = 0u; u < mn; ++u) {
                     uint32_t s = (u << sh) | rn;
                     float prev = __half2float(src[s >> kp]);
-                    if (prev > 65504.0f) continue;
-                    float d = xp - cb_val(s);
-                    float c = prev + wp * (d * d);
+                    if (prev > 65504.0f) { hb += h_step_u; continue; }
+                    float c;
+                    if (s_cost != nullptr) {
+                        c = prev + s_cost[hb >> 21];
+                    } else {
+                        float d = xp - __half2float(TFQ5_LDG(&lut2048[hb >> 21]));
+                        c = prev + wp * (d * d);
+                    }
                     if (c < best) { best = c; best_u = (uint8_t)u; }
+                    hb += h_step_u;
                 }
                 dst[rn] = (best < 1e30f) ? __float2half_rn(fminf(fmaxf(best - drift, -60000.0f), 60000.0f)) : INF_H;
                 bpp[rn] = best_u;
@@ -364,11 +426,24 @@ __device__ __forceinline__ void tfq5_viterbi_exact_core(
 
     __half* src_last = flip ? M1 : M0;
     const float xp = x[255], wp = hw ? hw[255] : 1.0f;
+    if (s_cost != nullptr) {
+        uint32_t ri = 0u;
+        for (uint32_t i = tid; i < 2048u; i += nthreads) {
+            const float d = xp - r_lut[ri++];
+            s_cost[i] = wp * (d * d);
+        }
+        __syncthreads();
+    }
     float lb = 1e38f; uint32_t ls = 0xFFFFFFFFu;
     for (uint32_t s = tid; s < 65536u; s += nthreads) {
         float prev = __half2float(src_last[s >> ko]);
-        float d = xp - cb_val(s);
-        float c = prev + wp * (d * d);
+        float c;
+        if (s_cost != nullptr) {
+            c = prev + s_cost[(s * K_MUL1) >> 21];
+        } else {
+            float d = xp - cb_tfq5(s, lut2048);
+            c = prev + wp * (d * d);
+        }
         if (c < lb) { lb = c; ls = s; }
     }
     uint32_t best_s = dev_reduce_argmin(lb, ls, dc, ds, warp, lane, n_warps);
@@ -399,9 +474,8 @@ __global__ void tfq5_viterbi_exact_smem_k(
     if (blockIdx.x >= num_tiles) return;
     __shared__ __half s_M0[SMEM_N];
     __shared__ __half s_M1[SMEM_N];
-    __shared__ float  s_lut[2048];
-    for (uint32_t i = threadIdx.x; i < 2048u; i += blockDim.x) s_lut[i] = __half2float(lut2048[i]);
-    tfq5_viterbi_exact_core(s_M0, s_M1, s_lut, tiles_in, h_weights, drift_in, lut2048, bp_buf, words_out,
+    __shared__ float  s_cost[2048];
+    tfq5_viterbi_exact_core(s_M0, s_M1, s_cost, tiles_in, h_weights, drift_in, lut2048, bp_buf, words_out,
                             q_out, stats_out, red_c, red_s, blockIdx.x, ke, ko, rate_x2, use_hweight, write_q, bp_stride);
 }
 
@@ -425,10 +499,9 @@ __global__ void tfq5_viterbi_exact_dev_k(
     uint32_t num_tiles, uint32_t ke, uint32_t ko, uint32_t rate_x2, uint32_t use_hweight, uint32_t write_q, uint32_t bp_stride
 ) {
     if (blockIdx.x >= num_tiles) return;
-    __shared__ float s_lut[2048];
-    for (uint32_t i = threadIdx.x; i < 2048u; i += blockDim.x) s_lut[i] = __half2float(lut2048[i]);
+    __shared__ float s_cost[2048];
     __half* M0 = cost_scratch + (uint64_t)blockIdx.x * (2ull * (uint64_t)bp_stride);
-    tfq5_viterbi_exact_core(M0, M0 + bp_stride, s_lut, tiles_in, h_weights, drift_in, lut2048, bp_buf, words_out,
+    tfq5_viterbi_exact_core(M0, M0 + bp_stride, s_cost, tiles_in, h_weights, drift_in, lut2048, bp_buf, words_out,
                             q_out, stats_out, red_c, red_s, blockIdx.x, ke, ko, rate_x2, use_hweight, write_q, bp_stride);
 }
 
