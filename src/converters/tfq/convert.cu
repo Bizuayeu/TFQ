@@ -304,8 +304,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc((void**)&d_wout,  (size_t)vit_batch * max_tw * 4ull));
     CUDA_CHECK(cudaMalloc((void**)&d_qout,  (size_t)vit_batch * 256ull * 4ull));
     CUDA_CHECK(cudaMalloc((void**)&d_stats, (size_t)vit_batch * 3ull * 4ull));
-    CUDA_CHECK(cudaMalloc((void**)&d_red_c, (size_t)vit_batch * 8ull * 4ull));
-    CUDA_CHECK(cudaMalloc((void**)&d_red_s, (size_t)vit_batch * 8ull * 4ull));
+    CUDA_CHECK(cudaMalloc((void**)&d_red_c, (size_t)vit_batch * 32ull * 4ull));
+    CUDA_CHECK(cudaMalloc((void**)&d_red_s, (size_t)vit_batch * 32ull * 4ull));
     if (need_cost_scratch) {
         CUDA_CHECK(cudaMalloc((void**)&d_cost, (size_t)vit_batch * 2ull * max_bp_stride * 2ull));
     }
@@ -323,22 +323,22 @@ int main(int argc, char** argv) {
                 n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u
             );
         } else if (ke >= 4u) {
-            tfq5_viterbi_exact_smem_k<4096u><<<n_tiles, 256>>>(
+            tfq5_viterbi_exact_smem_k<4096u><<<n_tiles, 512>>>(
                 tptr, hptr, dptr, d_lut, d_bp, d_wout, d_qout, d_stats, d_red_c, d_red_s,
                 n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride
             );
         } else if (ke == 3u) {
-            tfq5_viterbi_exact_smem_k<8192u><<<n_tiles, 256>>>(
+            tfq5_viterbi_exact_smem_k<8192u><<<n_tiles, 1024>>>(
                 tptr, hptr, dptr, d_lut, d_bp, d_wout, d_qout, d_stats, d_red_c, d_red_s,
                 n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride
             );
         } else if (ke == 2u && can_dyn64k) {
-            tfq5_viterbi_exact_dyn_k<<<n_tiles, 256, 65536>>>(
+            tfq5_viterbi_exact_dyn_k<<<n_tiles, 1024, 65536>>>(
                 tptr, hptr, dptr, d_lut, d_bp, d_wout, d_qout, d_stats, d_red_c, d_red_s,
                 n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride
             );
         } else {
-            tfq5_viterbi_exact_dev_k<<<n_tiles, 256>>>(
+            tfq5_viterbi_exact_dev_k<<<n_tiles, 1024>>>(
                 tptr, hptr, dptr, d_lut, d_bp, d_wout, d_qout, d_stats, d_red_c, d_red_s, d_cost,
                 n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride
             );
