@@ -14,7 +14,7 @@
 #include <unordered_set>
 #include <vector>
 #include "../converters/tfq_xxh64.hpp"
-#include "../converters/tfq5/tfq5_format.hpp"
+#include "../converters/tfq/tfq5_format.hpp"
 
 static constexpr uint32_t MAGIC_PWV3 = 0x33565750u;
 static constexpr uint32_t MAGIC_PWV4 = 0x34565750u;

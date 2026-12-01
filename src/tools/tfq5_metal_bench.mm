@@ -17,7 +17,7 @@
 #include <random>
 #include <string>
 #include <vector>
-#include "../converters/tfq5/tfq5_format.hpp"
+#include "../converters/tfq/tfq5_format.hpp"
 
 struct MetalTfq5Params {
     uint32_t rows, n, k, ldx, ldo, ksplit, has_su, has_sv, row_off, k_off;

@@ -4,7 +4,7 @@
 //
 // Compiled with -fno-fast-math -fmetal-math-mode=safe
 // -fmetal-math-fp32-functions=precise -ffp-contract=off for 100% SHA-256
-// cross-platform bit-identity with src/converters/tfq5/convert.cu.
+// cross-platform bit-identity with src/converters/tfq/convert.cu.
 // ============================================================================
 #include <metal_stdlib>
 using namespace metal;

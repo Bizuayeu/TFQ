@@ -8,7 +8,7 @@
 //   - Exact global-Hessian block-scale refit + 2-step FP64 Hessian S_blk/sv polish (`--polish`)
 //   - Equilibration modes: none | signs | sinkhorn | heq (Cauchy-Schwarz Hessian eq)
 //   - Optional 2-stage per-layer sequential conversion (`--stage gu`, `--stage down --merge-gu`)
-//   - 100% algorithmic parity with src/converters/tfq5/convert_moe.mm (Metal)!
+//   - 100% algorithmic parity with src/converters/tfq/convert_moe.mm (Metal)!
 // ============================================================================
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -63,7 +63,7 @@ glm: $(BUILD)/tfq3-glm-convert $(BUILD)/tfq3-glm-convert.metallib
 
 inkling2: $(BUILD)/tfq3-inkling2-convert $(BUILD)/tfq3-inkling2-convert.metallib
 
-$(BUILD)/tfq3-inspect: src/tools/tfq3_inspect.cpp src/converters/tfq_xxh64.hpp src/converters/tfq5/tfq5_format.hpp | $(BUILD)
+$(BUILD)/tfq3-inspect: src/tools/tfq3_inspect.cpp src/converters/tfq_xxh64.hpp src/converters/tfq/tfq5_format.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/tfq3-qwen27-package: src/converters/qwen27/package.cpp | $(BUILD)
@@ -139,23 +139,23 @@ $(BUILD)/tfq4-metal-test.metallib: src/kernels/metal/tfq4_metal.metal | $(BUILD)
 	$(METALLIB) $(BUILD)/tfq4_metal.air -o $@
 	@rm -f $(BUILD)/tfq4_metal.air
 
-$(BUILD)/tfq5-convert: src/converters/tfq5/convert.mm src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-convert: src/converters/tfq/convert.mm src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(OBJCXX) -ffp-contract=off -DTFQ5_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -framework Accelerate $< -o $@
 
-$(BUILD)/tfq5-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
+$(BUILD)/tfq5-convert.metallib: src/converters/tfq/convert.metal | $(BUILD)
 	$(METAL) $(METAL_ENC_FLAGS) -c $< -o $(BUILD)/tfq5_convert.air
 	$(METALLIB) $(BUILD)/tfq5_convert.air -o $@
 	@rm -f $(BUILD)/tfq5_convert.air
 
-$(BUILD)/tfq5-moe-convert: src/converters/tfq5/convert_moe.mm src/converters/tfq5/tfq5_moe_common.hpp src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-moe-convert: src/converters/tfq/convert_moe.mm src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(OBJCXX) -ffp-contract=off -DTFQ5_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -framework Accelerate $< -o $@
 
-$(BUILD)/tfq5-moe-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
+$(BUILD)/tfq5-moe-convert.metallib: src/converters/tfq/convert.metal | $(BUILD)
 	$(METAL) $(METAL_ENC_FLAGS) -c $< -o $(BUILD)/tfq5_moe_convert.air
 	$(METALLIB) $(BUILD)/tfq5_moe_convert.air -o $@
 	@rm -f $(BUILD)/tfq5_moe_convert.air
 
-$(BUILD)/tfq5-metal-bench: src/tools/tfq5_metal_bench.mm src/converters/tfq5/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-metal-bench: src/tools/tfq5_metal_bench.mm src/converters/tfq/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(OBJCXX) $< -o $@
 
 $(BUILD)/tfq5-metal-bench.metallib: src/kernels/metal/tfq5_metal.metal | $(BUILD)
@@ -171,10 +171,10 @@ $(BUILD)/tfq3-generic-convert-cuda: src/converters/generic/convert.cu src/conver
 $(BUILD)/tfq4-convert-cuda: src/converters/tfq4/convert.cu src/converters/tfq4/tfq4_format.hpp src/converters/tfq4/tfq4_encode_common.cuh src/converters/generic/planner.hpp $(METAL_ENC_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) $< -o $@
 
-$(BUILD)/tfq5-convert-cuda: src/converters/tfq5/convert.cu src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_conv_kernels.cuh src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-convert-cuda: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $< -o $@
 
-$(BUILD)/tfq5-moe-convert-cuda: src/converters/tfq5/convert_moe.cu src/converters/tfq5/tfq5_moe_common.hpp src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_conv_kernels.cuh src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-moe-convert-cuda: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $< -o $@
 
 $(BUILD)/tfq3-qwen27-convert-cuda: src/converters/qwen27/convert.cu src/converters/cuda_encode_common.cuh $(METAL_ENC_HDRS) | $(BUILD)
@@ -198,7 +198,7 @@ $(BUILD)/tfq3-cuda-test: src/tools/tfq3_cuda_bench.cu src/kernels/cuda/tfq3_cuda
 $(BUILD)/tfq4-cuda-test: src/tools/tfq4_cuda_bench.cu src/kernels/cuda/tfq4_cuda.cuh src/converters/tfq4/tfq4_format.hpp | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
-$(BUILD)/tfq5-cuda-bench: src/tools/tfq5_cuda_bench.cu src/kernels/cuda/tfq5_cuda.cuh src/converters/tfq5/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-cuda-bench: src/tools/tfq5_cuda_bench.cu src/kernels/cuda/tfq5_cuda.cuh src/converters/tfq/tfq5_format.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
 $(BUILD)/tfq4-e8-bench: src/tools/tfq4_e8_bench.cu | $(BUILD)

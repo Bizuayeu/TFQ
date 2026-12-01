@@ -10,7 +10,7 @@
 //   - Optional --bench (rows=1, 4, 16, 64, 512 on EXLR8/GLM/Qwen27 shapes)
 // ============================================================================
 #include "../kernels/cuda/tfq5_cuda.cuh"
-#include "../converters/tfq5/tfq5_format.hpp"
+#include "../converters/tfq/tfq5_format.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
