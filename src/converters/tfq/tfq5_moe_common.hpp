@@ -794,11 +794,36 @@ static inline void unpack_moe_expert_proj_to_f32(
         size_t esz = (tw.dtype == "F32") ? 4u : ((tw.dtype == "F64") ? 8u : 2u);
         const uint8_t* w_e = w_all + (size_t)e * orig_R * orig_C * esz;
         const bool is_transposed = (tw.shape.size() == 3 && tw.shape[1] == (int64_t)orig_C && tw.shape[2] == (int64_t)orig_R);
-        for (uint32_t r = 0; r < orig_R; ++r) {
-            float* dst = &out[(size_t)r * pad_C];
-            for (uint32_t c = 0; c < orig_C; ++c) {
-                size_t idx = is_transposed ? ((size_t)c * orig_R + r) : ((size_t)r * orig_C + c);
-                dst[c] = read_scalar_f32(w_e, tw.dtype, idx);
+        if (tw.dtype == "BF16") {
+            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(w_e);
+            if (is_transposed) {
+                // Cache-tiled 64x64 BF16 transpose -> F32
+                for (uint32_t c0 = 0; c0 < orig_C; c0 += 64u) {
+                    const uint32_t c1 = std::min(orig_C, c0 + 64u);
+                    for (uint32_t r0 = 0; r0 < orig_R; r0 += 64u) {
+                        const uint32_t r1 = std::min(orig_R, r0 + 64u);
+                        for (uint32_t c = c0; c < c1; ++c) {
+                            const uint16_t* srow = src16 + (size_t)c * orig_R;
+                            for (uint32_t r = r0; r < r1; ++r) {
+                                out[(size_t)r * pad_C + c] = bf16_to_f32(srow[r]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t r = 0; r < orig_R; ++r) {
+                    const uint16_t* srow = src16 + (size_t)r * orig_C;
+                    float* dst = &out[(size_t)r * pad_C];
+                    for (uint32_t c = 0; c < orig_C; ++c) dst[c] = bf16_to_f32(srow[c]);
+                }
+            }
+        } else {
+            for (uint32_t r = 0; r < orig_R; ++r) {
+                float* dst = &out[(size_t)r * pad_C];
+                for (uint32_t c = 0; c < orig_C; ++c) {
+                    size_t idx = is_transposed ? ((size_t)c * orig_R + r) : ((size_t)r * orig_C + c);
+                    dst[c] = read_scalar_f32(w_e, tw.dtype, idx);
+                }
             }
         }
         return;

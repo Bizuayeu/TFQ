@@ -824,6 +824,13 @@ struct HessianStore {
             for (uint32_t r = 0; r < orig_C; ++r) {
                 std::memcpy(&H_out[(size_t)r * pad_C], p + (size_t)r * orig_C, (size_t)orig_C * sizeof(double));
             }
+        } else if (ti.dtype == "F32") {
+            const float* p = reinterpret_cast<const float*>(ptr);
+            for (uint32_t r = 0; r < orig_C; ++r) {
+                const float* src_r = p + (size_t)r * orig_C;
+                double* dst_r = &H_out[(size_t)r * pad_C];
+                for (uint32_t c = 0; c < orig_C; ++c) dst_r[c] = (double)src_r[c];
+            }
         } else {
             for (uint32_t r = 0; r < orig_C; ++r) {
                 for (uint32_t c = 0; c < orig_C; ++c) {
