@@ -183,6 +183,7 @@ make test-tfq4-cuda CUDA_ARCH=sm_121
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full provenance-tagged benchmarks (`[MEASURED]` / `[SOURCE-INSPECTED]` / `[NOT VERIFIED]`), plus undrafted GB10 dense receipt [`benchmarks/qwen38_27b_gb10_undrafted.json`](benchmarks/qwen38_27b_gb10_undrafted.json).
 - **[`docs/TFQ4_SUB3BIT.md`](docs/TFQ4_SUB3BIT.md)** — Legacy sub-3-bit (`2.001` & `2.251 bpw`) `TFQ4-E8P` lattice format (`table_kind=0/1/2/3`), hybrid hot/cold MoE (`heat432` / `heat43225`), and Metal/CUDA kernels.
 - **[`docs/TENSORFOLD_LOADER_SPEC.md`](docs/TENSORFOLD_LOADER_SPEC.md)** — Runtime integration spec for GLM `--keep-nonmoe-bf16` and Inkling-2 checkpoints.
+- **[`docs/ERGO_TENSORFOLD_SPEC.md`](docs/ERGO_TENSORFOLD_SPEC.md)** — Verified `Amazon-FMR/Ergo` (`1.1T` MXFP4 → `~426 GiB` TFQ Balanced) + `Ergo-dspark` TensorFold serving & loader spec.
 - **[`tools/tfq5_knapsack.py`](tools/tfq5_knapsack.py)** & **[`tools/tfq_profiles.py`](tools/tfq_profiles.py)** — `0.5`-step Hessian-KL knapsack planner (`tfq knapsack`) and single-repo HTTP Range multi-profile / TP puller (`tfq pull` / `tfq profile-build`).
 - **[`tools/tfq3_eval.py`](tools/tfq3_eval.py)** — `tfq3-eval` CLI for offline `XXH64` inspection, WikiText-2 PPL, paired full-vocab `fp64` KL, throughput benchmarks, and Hugging Face model-card generation.
 - **[`tools/tfq3_hessian.py`](tools/tfq3_hessian.py)** — Optional calibration-aware Hessian-weighted Beam-Viterbi + LDLQ encoder (`TFPN`/`TFP4`) and Safetensors Hessian exporter (`--export-hessians` / `--load-hessians`).
