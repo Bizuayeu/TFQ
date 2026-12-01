@@ -20,7 +20,7 @@
 namespace fs = std::filesystem;
 using namespace tfq5_conv;
 
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef TFQ5_HIP_BACKEND
 #define TFQ5_GPU_BACKEND "HIP"
 #define TFQ5_CONVERT_BIN "tfq5-convert-hip"
 #else
@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     const uint32_t min_ke = tfq5::rate_k_even(min_r2_used);
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef TFQ5_HIP_BACKEND
     const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlock >= 65536);
 #else
     const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlockOptin >= 65536);

@@ -6,7 +6,11 @@
 //   CUDA: --fmad=false --prec-div=true --prec-sqrt=true -Xcompiler -ffp-contract=off
 //   HIP:  -x hip -O3 -std=c++17 --offload-arch=gfx942 -ffp-contract=off -fno-fast-math
 // ============================================================================
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__) || defined(__HIPCC__)
+#define TFQ5_HIP_BACKEND 1
+#ifndef __HIP_PLATFORM_AMD__
+#define __HIP_PLATFORM_AMD__ 1
+#endif
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #define TFQ5_SHFL_XOR(val, delta) __shfl_xor((val), (delta), 32)

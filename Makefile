@@ -234,10 +234,10 @@ $(BUILD)/tfq4-e8-bench: src/tools/tfq4_e8_bench.cu | $(BUILD)
 hip: tools $(BUILD)/tfq5-convert-hip $(BUILD)/tfq5-moe-convert-hip $(BUILD)/tfq3-hip-test
 
 $(BUILD)/tfq5-convert-hip: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -x none -o $@ $(HIP_BLAS_LIBS)
+	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
 $(BUILD)/tfq5-moe-convert-hip: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -x none -o $@ $(HIP_BLAS_LIBS)
+	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
 $(BUILD)/tfq3-hip-test: src/tools/tfq3_hip_bench.hip src/kernels/hip/tfq3_hip.h | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $< -o $@
