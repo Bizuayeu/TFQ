@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
         max_n_exp_any = std::max(max_n_exp_any, d.n_experts);
         descs.push_back(std::move(d));
     }
+    cache.evict_all();
     if (descs.empty()) { fprintf(stderr, "No supported MoE layers in requested range\n"); return 1; }
 
     auto trace_ranks = trace_path.empty()
@@ -772,6 +773,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (int p = 0; p < 3; ++p) {
+                if (!d.has_gate && p == 0) continue;
                 char tnm[64], full_key[96];
                 snprintf(tnm, sizeof(tnm), "e%03d.%s", e, kProjOut[p]);
                 snprintf(full_key, sizeof(full_key), "L%02d.e%03d.%s", d.layer_idx, e, kProjOut[p]);

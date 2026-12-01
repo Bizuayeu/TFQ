@@ -295,19 +295,21 @@ struct MoeShardCache {
 enum class MoeArch {
     INKLING2,   // 3D interleaved w13_weight / w2_weight (NVFP4, MXFP8, or BF16/F16/F32)
     PER_EXPERT, // GLM-5.3 / Mixtral / DeepSeek per-expert 2D tensors (FP8, NVFP4, BF16/F16/F32)
-    STACKED_3D  // FlashNext 3D stacked gate_proj/up_proj/down_proj (BF16/FP8/NVFP4/MLX-Q8)
+    STACKED_3D, // FlashNext 3D stacked gate_proj/up_proj/down_proj (BF16/FP8/NVFP4/MLX-Q8)
+    ERGO        // Amazon Ergo 2-proj 3D stacked feed_forward.{up_proj,down_proj} (MXFP4 or BF16)
 };
 
 struct MoeLayerDesc {
     int layer_idx = 0;
     MoeArch arch = MoeArch::INKLING2;
-    std::string prefix;       // e.g. "model.llm.layers.0.mlp" or "model.language_model.layers.3.mlp"
+    std::string prefix;       // e.g. "model.llm.layers.0.mlp" or "layers.1.feed_forward"
     std::string stack_sub;    // for STACKED_3D: "switch_mlp" or "experts"
     std::string proj_g = "gate_proj", proj_u = "up_proj", proj_d = "down_proj";
     std::string shared_pfx;   // empty if no shared experts
-    std::string fmt_tag;      // "NVFP4", "MXFP8", "FP8", "BF16", "F16", "F32", "MLX-Q8"
+    std::string fmt_tag;      // "NVFP4", "MXFP4", "MXFP8", "FP8", "BF16", "F16", "F32", "MLX-Q8"
     int n_experts = 0;
     uint32_t H = 0, I = 0;    // hidden_size (down orig_R / gu orig_C), inter_size (gu orig_R / down orig_C)
+    bool has_gate = true;     // false for 2-projection MoEs (e.g. Amazon Ergo up+down)
     bool has_shared = false;
     uint32_t shared_I = 0;
 };
@@ -316,7 +318,10 @@ static inline std::vector<int> discover_moe_layers(MoeShardCache& cache) {
     std::set<int> layers;
     for (const auto& kv : cache.weight_map) {
         const std::string& nm = kv.first;
-        if (nm.find(".experts.") == std::string::npos && nm.find(".switch_mlp.") == std::string::npos) continue;
+        bool is_moe = (nm.find(".experts.") != std::string::npos)
+                   || (nm.find(".switch_mlp.") != std::string::npos)
+                   || (nm.find(".feed_forward.up_proj") != std::string::npos && nm.find("shared") == std::string::npos);
+        if (!is_moe) continue;
         size_t pos = nm.find("layers.");
         if (pos == std::string::npos) continue;
         pos += 7;
@@ -461,6 +466,39 @@ static inline bool detect_moe_layer(MoeShardCache& cache, int lyr, MoeLayerDesc&
                         return true;
                     }
                 }
+            }
+        }
+    }
+
+    // 4. Amazon Ergo 2-projection 3D stacked feed_forward.{up_proj,down_proj} (MXFP4 or BF16/F16/F32)
+    for (const char* lp : {"layers", "model.layers"}) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s.%d.feed_forward", lp, lyr);
+        std::string ffn_pfx = buf;
+        std::string u3 = ffn_pfx + ".up_proj";
+        std::string d3 = ffn_pfx + ".down_proj";
+        if (cache.has_tensor(u3) && cache.has_tensor(d3)) {
+            TensorInfo tu, td;
+            cache.get_tensor(u3, &tu);
+            cache.get_tensor(d3, &td);
+            if (tu.shape.size() == 3 && td.shape.size() == 3 && tu.shape[0] == td.shape[0]) {
+                d.arch = MoeArch::ERGO;
+                d.prefix = ffn_pfx;
+                d.n_experts = (int)tu.shape[0];
+                d.has_gate = false;
+                d.has_shared = false; // keep BF16 shared_up_proj/shared_down_proj intact in non-MoE
+                if (tu.dtype == "U8" && cache.has_tensor(u3 + "_scale") && cache.has_tensor(d3 + "_scale")) {
+                    // MXFP4: up_proj [E, I, H/2], down_proj [E, H, I/2] (standard [out, in/2] layout)
+                    d.I = (uint32_t)tu.shape[1];
+                    d.H = (uint32_t)td.shape[1];
+                    d.fmt_tag = "MXFP4";
+                } else {
+                    // BF16/F16/F32: Amazon-FMR/Ergo-bf16 stores [E, H, I] / [E, I, H]
+                    d.H = (uint32_t)tu.shape[1];
+                    d.I = (uint32_t)tu.shape[2];
+                    d.fmt_tag = tu.dtype;
+                }
+                return true;
             }
         }
     }
@@ -731,6 +769,41 @@ static inline void unpack_moe_expert_proj_to_f32(
         return;
     }
 
+    if (d.arch == MoeArch::ERGO) {
+        std::string nm = d.prefix + ((proj == 2) ? ".down_proj" : ".up_proj");
+        TensorInfo tw;
+        const uint8_t* w_all = cache.get_tensor(nm, &tw);
+        if (d.fmt_tag == "MXFP4") {
+            TensorInfo ts;
+            const uint8_t* s_all = cache.get_tensor(nm + "_scale", &ts);
+            const uint8_t* w_e = w_all + (size_t)e * orig_R * (orig_C >> 1);
+            const uint8_t* s_e = s_all + (size_t)e * orig_R * (orig_C >> 5);
+            for (uint32_t r = 0; r < orig_R; ++r) {
+                const uint8_t* crow = w_e + (size_t)r * (orig_C >> 1);
+                const uint8_t* srow = s_e + (size_t)r * (orig_C >> 5);
+                float* dst = &out[(size_t)r * pad_C];
+                for (uint32_t c = 0; c < orig_C; ++c) {
+                    uint8_t byte = crow[c >> 1];
+                    uint32_t nib = (c & 1u) ? (byte >> 4) : (byte & 15u);
+                    dst[c] = e2m1_to_f32(nib) * e8m0_to_f32(srow[c >> 5]);
+                }
+            }
+            return;
+        }
+        // BF16 / F16 / F32: Ergo-bf16 stores [E, orig_C, orig_R] transposed
+        size_t esz = (tw.dtype == "F32") ? 4u : ((tw.dtype == "F64") ? 8u : 2u);
+        const uint8_t* w_e = w_all + (size_t)e * orig_R * orig_C * esz;
+        const bool is_transposed = (tw.shape.size() == 3 && tw.shape[1] == (int64_t)orig_C && tw.shape[2] == (int64_t)orig_R);
+        for (uint32_t r = 0; r < orig_R; ++r) {
+            float* dst = &out[(size_t)r * pad_C];
+            for (uint32_t c = 0; c < orig_C; ++c) {
+                size_t idx = is_transposed ? ((size_t)c * orig_R + r) : ((size_t)r * orig_C + c);
+                dst[c] = read_scalar_f32(w_e, tw.dtype, idx);
+            }
+        }
+        return;
+    }
+
     // PER_EXPERT 2D (GLM-5.3 / Mixtral / DeepSeek)
     const std::string& pnm = (proj == 0) ? d.proj_g : ((proj == 1) ? d.proj_u : d.proj_d);
     char base[256];
@@ -786,6 +859,10 @@ static inline std::vector<int> rank_moe_experts_datafree(
 
     std::string gw_name = d.prefix + ".gate.weight";
     std::string gb_name = d.prefix + ".gate.bias";
+    if (!cache.has_tensor(gw_name) && cache.has_tensor(d.prefix + ".gate_kernel")) {
+        gw_name = d.prefix + ".gate_kernel";
+        gb_name = d.prefix + ".router_bias";
+    }
     if (cache.has_tensor(gw_name)) {
         TensorInfo ti;
         const uint8_t* p = cache.get_tensor(gw_name, &ti);
@@ -799,6 +876,17 @@ static inline std::vector<int> rank_moe_experts_datafree(
                 }
                 scores[e] = std::sqrt(ss);
             }
+        } else if (ti.shape.size() == 2 && ti.shape[0] == (int64_t)d.H && ti.shape[1] == n_exp) {
+            // Transposed router kernel [H, E] (e.g. Amazon Ergo gate_kernel)
+            has_r = true;
+            std::vector<double> ss(n_exp, 0.0);
+            for (uint32_t c = 0; c < d.H; ++c) {
+                for (int e = 0; e < n_exp; ++e) {
+                    double v = (double)read_scalar_f32(p, ti.dtype, (size_t)c * n_exp + e);
+                    ss[e] += v * v;
+                }
+            }
+            for (int e = 0; e < n_exp; ++e) scores[e] = std::sqrt(ss[e]);
         }
     }
     if (cache.has_tensor(gb_name)) {

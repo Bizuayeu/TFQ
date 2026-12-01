@@ -293,6 +293,8 @@ elif mt in ("inkling2", "inkling2_loop"):
     family = "inkling2"
 elif mt == "ernie5_5_moe":
     family = "ernie"
+elif mt == "ergo":
+    family = "ergo"
 nl = tc.get("num_hidden_layers") or cfg.get("num_hidden_layers") or 0
 mtp = cfg.get("num_nextn_predict_layers") or 0
 if mt == "glm_moe_dsa":
@@ -597,7 +599,7 @@ run_convert() {
     fi
 
     if [ "$family" = "auto" ]; then
-        if [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ -n "$moe_mode" ]; }; then
+        if [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ "$detected_family" = "ergo" ] || [ -n "$moe_mode" ]; }; then
             family="moe"
         elif [ -n "$target_gib" ] || [ -n "$fit_mode" ] || [ -n "$bits_override" ] || [ "$is_tfq4" -eq 1 ] || [ "$is_tfq5" -eq 1 ] || [ "$quantize_vision" -eq 1 ] || [ "$quantize_drafter" -eq 1 ] || [ "$quantize_embed" -eq 1 ]; then
             family="generic"
@@ -606,7 +608,7 @@ run_convert() {
         else
             family="generic"
         fi
-    elif [ "$is_tfq5" -eq 1 ] && { [ "$family" = "inkling2" ] || [ "$family" = "glm" ] || [ "$family" = "flashnext" ]; }; then
+    elif [ "$is_tfq5" -eq 1 ] && { [ "$family" = "inkling2" ] || [ "$family" = "glm" ] || [ "$family" = "flashnext" ] || [ "$family" = "ergo" ]; }; then
         family="moe"
     fi
 

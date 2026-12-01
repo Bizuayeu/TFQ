@@ -988,6 +988,19 @@ def test_unified_tfq_cli_and_tiers() -> None:
         assert "--stage gu" in proc_moe_h.stdout
         assert "--threads 16" in proc_moe_h.stdout
 
+        # Amazon Ergo (`model_type: "ergo"`) auto-detects as TFQ MoE
+        ergo_dir = Path(tmp) / "fake-ergo"
+        ergo_dir.mkdir()
+        (ergo_dir / "config.json").write_text(json.dumps({"model_type": "ergo"}), encoding="utf-8")
+        proc_ergo = subprocess.run(
+            [bin_tfq, str(ergo_dir), "--tier", "balanced", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "tfq5-moe-convert" in proc_ergo.stdout
+        assert "--bits 3.5" in proc_ergo.stdout
+
         # Multi-tier pull via `tfq pull --tier ultra|pro|tfq-45|40|micro|512g`
         rng = np.random.default_rng(777)
         pwv5_bytes = Path(PWV5_CANON).read_bytes()

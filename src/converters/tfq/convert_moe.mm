@@ -280,6 +280,7 @@ int main(int argc, char** argv) {
             max_n_exp_any = std::max(max_n_exp_any, d.n_experts);
             descs.push_back(std::move(d));
         }
+        cache.evict_all();
         if (descs.empty()) { fprintf(stderr, "No supported MoE layers in requested range\n"); return 1; }
 
         auto trace_ranks = trace_path.empty()
@@ -1232,7 +1233,7 @@ int main(int argc, char** argv) {
 
                         // Fast fused gate+up LDLQ-H path (batches gate+up into 288-tile GPU dispatches, 100% bit-exact!)
                         bool fused_gu_done = false;
-                        if (stage != "down" && has_ph_gu_cached && eq_mode == "signs" && (2u * (pad_I / 16u)) <= ws.vit_batch) {
+                        if (d.has_gate && stage != "down" && has_ph_gu_cached && eq_mode == "signs" && (2u * (pad_I / 16u)) <= ws.vit_batch) {
                             char tnm_g[64], fk_g[96], tnm_u[64], fk_u[96];
                             snprintf(tnm_g, sizeof(tnm_g), "e%03d.gate", e);
                             snprintf(fk_g,  sizeof(fk_g),  "L%02d.e%03d.gate", d.layer_idx, e);
@@ -1265,6 +1266,7 @@ int main(int argc, char** argv) {
                         }
 
                         for (int p = 0; p < 3; ++p) {
+                            if (!d.has_gate && p == 0) continue;
                             if (fused_gu_done && p < 2) continue;
                             if (stage == "gu" && p == 2) continue;
                             if (stage == "down" && p != 2) continue;
@@ -1325,7 +1327,7 @@ int main(int argc, char** argv) {
                         }
 
                         int done = done_exp.fetch_add(1) + 1;
-                        if (hstore.loaded && (done % 64 == 0 || done == n_exp_run)) {
+                        if ((hstore.loaded || n_exp_run >= 128) && (done % 64 == 0 || done == n_exp_run)) {
                             double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lyr).count();
                             printf("  L%02d [%s]: %d/%d experts (%.1fs)\n", d.layer_idx, stage.c_str(), done, n_exp_run, el);
                             fflush(stdout);
@@ -1457,6 +1459,7 @@ int main(int argc, char** argv) {
 
             for (int e = 0; e < n_exp_run; ++e) {
                 for (int p = 0; p < 3; ++p) {
+                    if (!d.has_gate && p == 0) continue;
                     char tnm[64];
                     snprintf(tnm, sizeof(tnm), "e%03d.%s", e, kProjOut[p]);
                     if (exp_present[(size_t)e * 3ull + p]) {
