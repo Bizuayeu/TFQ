@@ -1,13 +1,10 @@
 // ============================================================================
 // TFQ5 (Weyl-Golden-Angle 16-bit Gaussian Trellis, 1.5..5.0 bpw)
-// Model-Agnostic NVIDIA CUDA GPU Converter (v4.1)
+// Model-Agnostic NVIDIA CUDA & AMD ROCm/HIP GPU Converter (v4.1)
 //
-// Compiled with --fmad=false --prec-div=true --prec-sqrt=true
-// -Xcompiler -ffp-contract=off for 100% SHA-256 byte-identical
+// Compiled without fast-math / FMA contraction for 100% SHA-256 byte-identical
 // pw_v5_tables.bin and .tffp5 shards with Apple Silicon Metal.
 // ============================================================================
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,17 +20,25 @@
 namespace fs = std::filesystem;
 using namespace tfq5_conv;
 
+#ifdef __HIP_PLATFORM_AMD__
+#define TFQ5_GPU_BACKEND "HIP"
+#define TFQ5_CONVERT_BIN "tfq5-convert-hip"
+#else
+#define TFQ5_GPU_BACKEND "CUDA"
+#define TFQ5_CONVERT_BIN "tfq5-convert-cuda"
+#endif
+
 #define CUDA_CHECK(x) do { \
     cudaError_t e__ = (x); \
     if (e__ != cudaSuccess) { \
-        fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e__)); \
+        fprintf(stderr, TFQ5_GPU_BACKEND " error %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(e__)); \
         std::exit(1); \
     } \
 } while (0)
 
 static void print_usage(FILE* fp) {
     fprintf(fp,
-        "Usage: tfq5-convert-cuda --input DIR_OR_FILE --output DIR\n"
+        "Usage: " TFQ5_CONVERT_BIN " --input DIR_OR_FILE --output DIR\n"
         "                         [--bits 1.5|2|2.5|3|3.5|4|4.5|5] [--quality exact|fast]\n"
         "                         [--eq none|signs|sinkhorn] [--hessian-dir DIR]\n"
         "                         [--rate-plan JSON] [--target-bpw F] [--target-gib F]\n"
@@ -241,10 +246,14 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     const uint32_t min_ke = tfq5::rate_k_even(min_r2_used);
+#ifdef __HIP_PLATFORM_AMD__
+    const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlock >= 65536);
+#else
     const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlockOptin >= 65536);
     if (can_dyn64k) {
         CUDA_CHECK(cudaFuncSetAttribute(tfq5_viterbi_exact_dyn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     }
+#endif
 
     fs::create_directories(opt.out_dir);
     tfq5::PwV5Tables pwv5{};
@@ -765,7 +774,7 @@ int main(int argc, char** argv) {
                frob_red,
                global_polish.has_h ? ([&](){ static char b[64]; snprintf(b, sizeof(b), ", H_err -%.2f%%", h_red); return b; }()) : "");
     }
-    printf("TFQ5 CUDA DONE: %zu tensor(s) -> %.3f GiB (%zu shard(s), avg %.2f bpw, %s, eq=%s%s) | mean SNR=%.2f dB | %.1fs -> %s\n",
+    printf("TFQ5 " TFQ5_GPU_BACKEND " DONE: %zu tensor(s) -> %.3f GiB (%zu shard(s), avg %.2f bpw, %s, eq=%s%s) | mean SNR=%.2f dB | %.1fs -> %s\n",
            plan.jobs.size(), total_written / (double)(1ULL << 30), shards.size(),
            mean_bpw, quality.c_str(), eq_mode.c_str(),
            do_polish ? ", polish2" : "",

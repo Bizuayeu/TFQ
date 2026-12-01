@@ -13,14 +13,36 @@ NVCCFLAGS := -O3 -std=c++17 -arch=$(CUDA_ARCH) --use_fast_math
 NVCC_ENC_FLAGS := -O3 -std=c++17 -arch=$(CUDA_ARCH) --fmad=false --prec-div=true --prec-sqrt=true
 METAL_ENC_FLAGS := -fno-fast-math -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -ffp-contract=off -I src/converters
 HIPCC     ?= hipcc
-HIP_ARCH  ?= gfx1100
+# Default gfx942 (AMD Instinct MI300X, CDNA3); override e.g. HIP_ARCH=gfx90a (MI250) or HIP_ARCH=gfx1100 (RDNA3)
+HIP_ARCH  ?= gfx942
 HIPFLAGS  := -O3 -std=c++17 --offload-arch=$(HIP_ARCH)
+HIP_ENC_FLAGS := -O3 -std=c++17 --offload-arch=$(HIP_ARCH) -ffp-contract=off -fno-fast-math
+# Portable CBLAS/LAPACK for TFQ5 Hessian LDLQ/polish on Linux:
+#   HIP defaults ON (disable via USE_CBLAS=0); CUDA defaults OFF for minimal CI (enable via USE_CBLAS=1).
+CBLAS_CFLAGS   ?=
+CBLAS_LIBS     ?= -lopenblas -llapack
+HIP_USE_CBLAS  ?= $(if $(USE_CBLAS),$(USE_CBLAS),1)
+CUDA_USE_CBLAS ?= $(if $(USE_CBLAS),$(USE_CBLAS),0)
+ifeq ($(HIP_USE_CBLAS),1)
+HIP_BLAS_CFLAGS := -DTFQ5_USE_CBLAS $(CBLAS_CFLAGS)
+HIP_BLAS_LIBS   := $(CBLAS_LIBS)
+else
+HIP_BLAS_CFLAGS :=
+HIP_BLAS_LIBS   :=
+endif
+ifeq ($(CUDA_USE_CBLAS),1)
+CUDA_BLAS_CFLAGS := -DTFQ5_USE_CBLAS $(CBLAS_CFLAGS)
+CUDA_BLAS_LIBS   := $(CBLAS_LIBS)
+else
+CUDA_BLAS_CFLAGS :=
+CUDA_BLAS_LIBS   :=
+endif
 BUILD     := build
 PREFIX    ?= $(HOME)/.local
 BINDIR    := $(PREFIX)/bin
 LIBDIR    := $(PREFIX)/lib/tfq3
 
-.PHONY: all metal cuda hip generic qwen27 flashnext glm inkling2 tfq4 tfq5 tfq5-convert tfq5-convert-cuda tfq5-moe-convert tfq5-moe-convert-cuda tfq5-metal-bench tfq5-cuda-bench tools test test-metal test-tfq4-metal test-tfq5-metal test-cuda test-tfq4-cuda test-tfq5-cuda test-hip install uninstall clean
+.PHONY: all metal cuda hip generic qwen27 flashnext glm inkling2 tfq4 tfq5 tfq5-convert tfq5-convert-cuda tfq5-convert-hip tfq5-moe-convert tfq5-moe-convert-cuda tfq5-moe-convert-hip tfq5-metal-bench tfq5-cuda-bench tools test test-metal test-tfq4-metal test-tfq5-metal test-cuda test-tfq4-cuda test-tfq5-cuda test-hip install uninstall clean
 
 ifeq ($(UNAME_S),Darwin)
 all: tools metal
@@ -47,9 +69,13 @@ tfq5-convert: $(BUILD)/tfq5-convert $(BUILD)/tfq5-convert.metallib
 
 tfq5-convert-cuda: $(BUILD)/tfq5-convert-cuda
 
+tfq5-convert-hip: $(BUILD)/tfq5-convert-hip
+
 tfq5-moe-convert: $(BUILD)/tfq5-moe-convert $(BUILD)/tfq5-moe-convert.metallib
 
 tfq5-moe-convert-cuda: $(BUILD)/tfq5-moe-convert-cuda
+
+tfq5-moe-convert-hip: $(BUILD)/tfq5-moe-convert-hip
 
 tfq5-metal-bench: $(BUILD)/tfq5-metal-bench $(BUILD)/tfq5-metal-bench.metallib
 
@@ -172,10 +198,10 @@ $(BUILD)/tfq4-convert-cuda: src/converters/tfq4/convert.cu src/converters/tfq4/t
 	$(NVCC) $(NVCC_ENC_FLAGS) $< -o $@
 
 $(BUILD)/tfq5-convert-cuda: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $< -o $@
+	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $(CUDA_BLAS_CFLAGS) $< -o $@ $(CUDA_BLAS_LIBS)
 
 $(BUILD)/tfq5-moe-convert-cuda: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off $< -o $@
+	$(NVCC) $(NVCC_ENC_FLAGS) -Xcompiler -ffp-contract=off -Xcompiler -pthread $(CUDA_BLAS_CFLAGS) $< -o $@ $(CUDA_BLAS_LIBS)
 
 $(BUILD)/tfq3-qwen27-convert-cuda: src/converters/qwen27/convert.cu src/converters/cuda_encode_common.cuh $(METAL_ENC_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_ENC_FLAGS) $< -o $@
@@ -204,8 +230,14 @@ $(BUILD)/tfq5-cuda-bench: src/tools/tfq5_cuda_bench.cu src/kernels/cuda/tfq5_cud
 $(BUILD)/tfq4-e8-bench: src/tools/tfq4_e8_bench.cu | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $< -o $@
 
-# --- AMD ROCm / HIP Targets (RDNA3/4 gfx1100/gfx1200, CDNA2/3 gfx90a/gfx942) ---
-hip: $(BUILD)/tfq3-hip-test
+# --- AMD ROCm / HIP Targets (CDNA3 gfx942 MI300X, CDNA2 gfx90a MI250, RDNA3/4 gfx1100/gfx1200) ---
+hip: tools $(BUILD)/tfq5-convert-hip $(BUILD)/tfq5-moe-convert-hip $(BUILD)/tfq3-hip-test
+
+$(BUILD)/tfq5-convert-hip: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -x none -o $@ $(HIP_BLAS_LIBS)
+
+$(BUILD)/tfq5-moe-convert-hip: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -x none -o $@ $(HIP_BLAS_LIBS)
 
 $(BUILD)/tfq3-hip-test: src/tools/tfq3_hip_bench.hip src/kernels/hip/tfq3_hip.h | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $< -o $@

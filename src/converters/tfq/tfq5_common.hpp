@@ -1,9 +1,9 @@
 #pragma once
 // ============================================================================
-// TFQ5 Shared Host Utilities for Metal & CUDA Converters
+// TFQ5 Shared Host Utilities for Metal, CUDA & ROCm/HIP Converters
 //
-// Guarantees 100% SHA-256 bit-identity between Apple Silicon Metal and NVIDIA
-// CUDA converters by sharing identical fp64 host implementations of:
+// Guarantees 100% SHA-256 bit-identity between Apple Silicon Metal, NVIDIA
+// CUDA, and AMD ROCm/HIP converters by sharing identical fp64 host implementations of:
 //   - TFP5 v5 shard serialization (including FLAG_PER_ROWBLK_RATE block_meta)
 //   - Deterministic Sinkhorn / sign equilibration
 //   - Optional tfq_hessian_v1 loader + 2D FWHT rotation + Cholesky LDLQ prep
@@ -28,6 +28,16 @@
 #include <vector>
 #ifdef TFQ5_USE_ACCELERATE
 #include <Accelerate/Accelerate.h>
+using tfq5_lapack_int = __LAPACK_int;
+#define TFQ5_HAS_BLAS 1
+#elif defined(TFQ5_USE_CBLAS)
+#include <cblas.h>
+using tfq5_lapack_int = int;
+extern "C" {
+void dpotrf_(const char* uplo, const int* n, double* a, const int* lda, int* info);
+void dpotrs_(const char* uplo, const int* n, const int* nrhs, const double* a, const int* lda, double* b, const int* ldb, int* info);
+}
+#define TFQ5_HAS_BLAS 1
 #endif
 #include "../generic/planner.hpp"
 #include "tfq5_format.hpp"
@@ -877,13 +887,13 @@ static inline bool prepare_rotated_hessian(
         if (mult > 0.0) {
             for (uint32_t i = 0; i < C; ++i) H_damp[(size_t)i * C + i] += lam * mult;
         }
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
         // Row-major lower-triangular L (H = L * L^T) is column-major upper-triangular U (H = U^T * U).
         out.C_chol = H_damp;
         char uplo = 'U';
-        __LAPACK_int n = (__LAPACK_int)C;
-        __LAPACK_int lda = (__LAPACK_int)C;
-        __LAPACK_int info = 0;
+        tfq5_lapack_int n = (tfq5_lapack_int)C;
+        tfq5_lapack_int lda = (tfq5_lapack_int)C;
+        tfq5_lapack_int info = 0;
         dpotrf_(&uplo, &n, out.C_chol.data(), &lda, &info);
         ok = (info == 0);
         if (ok) {
@@ -971,7 +981,7 @@ static inline void ldlq_matmul_EG_f32(
         std::memset(EG_out, 0, (size_t)R * 16ull * sizeof(float));
         return;
     }
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     cblas_sgemm(
         CblasRowMajor, CblasNoTrans, CblasNoTrans,
         (int)R, 16, (int)rem_c,
@@ -1011,7 +1021,7 @@ static inline void ldlq_refit_block_scales_H_f32(
 
     std::vector<float> WH((size_t)R * 128ull, 0.0f);
     std::vector<float> QH((size_t)R * 128ull, 0.0f);
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128,
                 1.0f, w_rot_orig + c_blk, (int)C,
                 H_rot_f32 + (size_t)c_blk * C + c_blk, (int)C,
@@ -1093,7 +1103,7 @@ static inline void ldlq_matmul_EG(
         std::memset(EG_out, 0, (size_t)R * 16ull * sizeof(double));
         return;
     }
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     cblas_dgemm(
         CblasRowMajor, CblasNoTrans, CblasNoTrans,
         (int)R, 16, (int)rem_c,
@@ -1148,7 +1158,7 @@ static inline void ldlq_refit_block_scales_H(
 
     std::vector<double> WH((size_t)R * 128ull, 0.0);
     std::vector<double> QH((size_t)R * 128ull, 0.0);
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128, 1.0, W_d.data(), 128, H_bb.data(), 128, 0.0, WH.data(), 128);
     if (rem_bc > 0u) {
         cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, (int)rem_bc, 1.0,
@@ -1837,7 +1847,7 @@ static inline void polish_chunk_2step(
         const double* WH_rb = WH_precomp ? (WH_precomp + (size_t)(br * 128u) * C) : WH.data();
         if (use_h) {
             // Compute WH = W_rb @ H_raw (unless precomputed) and QH = W_hat @ H_raw once
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
             if (H_raw_f32) {
                 if (!WH_precomp) {
                     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, (int)C, 1.0f, W_rb, (int)C, H_raw_f32, (int)C, 0.0f, QH_f.data(), (int)C);
@@ -1916,7 +1926,7 @@ static inline void polish_chunk_2step(
                         double* arow = &A_bc[(size_t)rr * 128u];
                         for (uint32_t cc = 0; cc < 128u; ++cc) arow[cc] = svr * vrow[cc];
                     }
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
                     if (H_raw_f32) {
                         for (size_t idx = 0; idx < 128u * 128u; ++idx) A_bc_f[idx] = (float)A_bc[idx];
                         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, 128, 128,
@@ -1980,7 +1990,7 @@ static inline void polish_chunk_2step(
                                 for (uint32_t cc = 0; cc < 128u; ++cc) whrow[cc] += ds_sv * vrow[cc];
                             }
                             if (use_h) {
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
                                 if (H_raw_f32) {
                                     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, 128,
                                                 (float)ds, A_bc_f.data(), 128, H_raw_f32 + (size_t)c0 * C, (int)C,
@@ -2155,7 +2165,7 @@ static inline bool polish_su_exact_H(
     std::vector<double> G_M((size_t)C * C, 0.0);
     std::vector<double> WH_local;
     const double* WH_ptr = WH_precomp;
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     {
         std::vector<float> M_f((size_t)orig_R * C);
         for (size_t idx = 0; idx < (size_t)orig_R * C; ++idx) M_f[idx] = (float)M[idx];
@@ -2227,7 +2237,7 @@ static inline bool polish_su_exact_H(
 
     auto eval_quad = [&](const std::vector<double>& x) -> double {
         std::vector<double> Ax(C, 0.0);
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
         cblas_dsymv(CblasRowMajor, CblasUpper, (int)C, 1.0, A.data(), (int)C, x.data(), 1, 0.0, Ax.data(), 1);
 #else
         for (uint32_t i = 0; i < C; ++i) {
@@ -2255,11 +2265,11 @@ static inline bool polish_su_exact_H(
         A_reg[(size_t)c * C + c] += lam;
         su_opt[c] = b[c] + lam * su_old[c];
     }
-#ifdef TFQ5_USE_ACCELERATE
+#ifdef TFQ5_HAS_BLAS
     char uplo = 'U';
-    __LAPACK_int n = (__LAPACK_int)C;
-    __LAPACK_int nrhs = 1;
-    __LAPACK_int info = 0;
+    tfq5_lapack_int n = (tfq5_lapack_int)C;
+    tfq5_lapack_int nrhs = 1;
+    tfq5_lapack_int info = 0;
     dpotrf_(&uplo, &n, A_reg.data(), &n, &info);
     if (info != 0) return false;
     dpotrs_(&uplo, &n, &nrhs, A_reg.data(), &n, su_opt.data(), &n, &info);

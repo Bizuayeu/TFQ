@@ -1,20 +1,53 @@
 #pragma once
 // ============================================================================
-// Deterministic CUDA GPU Converter Kernels for TFQ5 (100% Bit-Identical to convert.metal)
+// Deterministic CUDA & AMD ROCm/HIP GPU Converter Kernels for TFQ5
+// (100% Bit-Identical to convert.metal across NVIDIA CUDA, AMD CDNA3 wave64 & RDNA3 wave32)
 // Shared by convert.cu (dense) and convert_moe.cu (Frontier MoE).
-// Compile with: --fmad=false --prec-div=true --prec-sqrt=true -Xcompiler -ffp-contract=off
+//   CUDA: --fmad=false --prec-div=true --prec-sqrt=true -Xcompiler -ffp-contract=off
+//   HIP:  -x hip -O3 -std=c++17 --offload-arch=gfx942 -ffp-contract=off -fno-fast-math
 // ============================================================================
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#define TFQ5_SHFL_XOR(val, delta) __shfl_xor((val), (delta), 32)
+#define TFQ5_LDG(ptr) (*(ptr))
+// CUDA -> HIP runtime API aliases shared by convert.cu and convert_moe.cu
+#define cudaError_t               hipError_t
+#define cudaSuccess               hipSuccess
+#define cudaGetErrorString        hipGetErrorString
+#define cudaGetLastError          hipGetLastError
+#define cudaDeviceProp            hipDeviceProp_t
+#define cudaGetDeviceProperties   hipGetDeviceProperties
+#define cudaMemGetInfo            hipMemGetInfo
+#define cudaMalloc                hipMalloc
+#define cudaFree                  hipFree
+#define cudaMemcpy                hipMemcpy
+#define cudaMemcpyAsync           hipMemcpyAsync
+#define cudaMemcpyHostToDevice    hipMemcpyHostToDevice
+#define cudaMemcpyDeviceToHost    hipMemcpyDeviceToHost
+#define cudaDeviceSynchronize     hipDeviceSynchronize
+#define cudaStream_t              hipStream_t
+#define cudaStreamCreate          hipStreamCreate
+#define cudaStreamDestroy         hipStreamDestroy
+#define cudaStreamSynchronize     hipStreamSynchronize
+#define cudaHostAlloc             hipHostMalloc
+#define cudaHostAllocDefault      hipHostMallocDefault
+#define cudaFreeHost              hipHostFree
+#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#define TFQ5_SHFL_XOR(val, delta) __shfl_xor_sync(0xFFFFFFFFu, (val), (delta))
+#define TFQ5_LDG(ptr) __ldg(ptr)
+#endif
 #include <cstdint>
 #include <cmath>
 
 __device__ __forceinline__ float tfq5_det_warp_sum(float v) {
-    v = v + __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-    v = v + __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    v = v + __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v = v + __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-    v = v + __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    v = v + TFQ5_SHFL_XOR(v, 16);
+    v = v + TFQ5_SHFL_XOR(v, 8);
+    v = v + TFQ5_SHFL_XOR(v, 4);
+    v = v + TFQ5_SHFL_XOR(v, 2);
+    v = v + TFQ5_SHFL_XOR(v, 1);
     return v;
 }
 
@@ -22,10 +55,10 @@ __device__ __forceinline__ void fwht128_warp4(float4& v, uint32_t lane) {
     #pragma unroll
     for (int d = 1; d <= 16; d <<= 1) {
         float4 o;
-        o.x = __shfl_xor_sync(0xFFFFFFFFu, v.x, d);
-        o.y = __shfl_xor_sync(0xFFFFFFFFu, v.y, d);
-        o.z = __shfl_xor_sync(0xFFFFFFFFu, v.z, d);
-        o.w = __shfl_xor_sync(0xFFFFFFFFu, v.w, d);
+        o.x = TFQ5_SHFL_XOR(v.x, d);
+        o.y = TFQ5_SHFL_XOR(v.y, d);
+        o.z = TFQ5_SHFL_XOR(v.z, d);
+        o.w = TFQ5_SHFL_XOR(v.w, d);
         bool keep = ((lane & (uint32_t)d) == 0u);
         v.x = keep ? (v.x + o.x) : (o.x - v.x);
         v.y = keep ? (v.y + o.y) : (o.y - v.y);
@@ -85,7 +118,7 @@ __global__ void tfq5_finalize_scales_k(
         if (s > 0.0f) {
             scales_f16[bi] = __float2half_rn(sqrtf(s * (1.0f / 16384.0f) + 1e-12f) * cb_scale);
         } else {
-            scales_f16[bi] = __ushort_as_half(0u);
+            scales_f16[bi] = __ushort_as_half((unsigned short)0u);
         }
     }
 }
@@ -136,7 +169,7 @@ __global__ void tfq5_extract_tiles_k(
 }
 
 __device__ __forceinline__ float cb_tfq5(uint32_t s, const __half* __restrict__ lut2048) {
-    return __half2float(__ldg(&lut2048[(s * 0x61C88647u) >> 21]));
+    return __half2float(TFQ5_LDG(&lut2048[(s * 0x61C88647u) >> 21]));
 }
 
 __device__ __forceinline__ uint32_t dev_reduce_argmin(
@@ -145,29 +178,30 @@ __device__ __forceinline__ uint32_t dev_reduce_argmin(
     float mv = v;
     #pragma unroll
     for (int d = 16; d >= 1; d >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, d);
+        float ov = TFQ5_SHFL_XOR(mv, d);
         mv = (ov < mv) ? ov : mv;
     }
     uint32_t ms = (v == mv) ? s : 0xFFFFFFFFu;
     #pragma unroll
     for (int d = 16; d >= 1; d >>= 1) {
-        uint32_t os = __shfl_xor_sync(0xFFFFFFFFu, ms, d);
+        uint32_t os = TFQ5_SHFL_XOR(ms, d);
         ms = (os < ms) ? os : ms;
     }
     if (lane == 0u) { dc[warp] = mv; ds[warp] = ms; }
+    __threadfence_block();
     __syncthreads();
     float gv = (lane < 8u) ? dc[lane] : 1e38f;
     uint32_t gs = (lane < 8u) ? ds[lane] : 0xFFFFFFFFu;
     float gmv = gv;
     #pragma unroll
     for (int d = 16; d >= 1; d >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, gmv, d);
+        float ov = TFQ5_SHFL_XOR(gmv, d);
         gmv = (ov < gmv) ? ov : gmv;
     }
     uint32_t gms = (gv == gmv) ? gs : 0xFFFFFFFFu;
     #pragma unroll
     for (int d = 16; d >= 1; d >>= 1) {
-        uint32_t os = __shfl_xor_sync(0xFFFFFFFFu, gms, d);
+        uint32_t os = TFQ5_SHFL_XOR(gms, d);
         gms = (os < gms) ? os : gms;
     }
     return gms;
@@ -244,7 +278,7 @@ __device__ __forceinline__ void tfq5_viterbi_exact_core(
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint64_t bps = (uint64_t)bp_stride;
     const float drift = drift_in[tgid];
-    const __half INF_H = __ushort_as_half(0x7C00u);
+    const __half INF_H = __ushort_as_half((unsigned short)0x7C00u);
 
     const float* x = tiles_in + (uint64_t)tgid * 256ull;
     const float* hw = use_hweight ? (h_weights + (uint64_t)tgid * 256ull) : nullptr;
@@ -254,7 +288,7 @@ __device__ __forceinline__ void tfq5_viterbi_exact_core(
 
     const uint32_t r0 = 0x5A5Au & ((1u << (16u - ke)) - 1u);
     const uint32_t R0 = 65536u >> ke;
-    for (uint32_t r = tid; r < R0; r += 256u) M0[r] = (r == r0) ? __ushort_as_half(0u) : INF_H;
+    for (uint32_t r = tid; r < R0; r += 256u) M0[r] = (r == r0) ? __ushort_as_half((unsigned short)0u) : INF_H;
     __syncthreads();
 
     bool flip = false;
