@@ -757,6 +757,7 @@ int main(int argc, char** argv) {
     cudaFree(d_hw); cudaFree(d_bp); cudaFree(d_wout); cudaFree(d_qout);
     cudaFree(d_stats); cudaFree(d_red_c); cudaFree(d_red_s);
     if (d_cost) cudaFree(d_cost);
+    tfq5_blas::release_thread_resources();
 
     plan.tfq_bytes = total_written;
     tfq_generic::package_residuals_and_manifest(

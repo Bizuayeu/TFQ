@@ -30,7 +30,7 @@
 #include <Accelerate/Accelerate.h>
 using tfq5_lapack_int = __LAPACK_int;
 #define TFQ5_HAS_BLAS 1
-#elif defined(TFQ5_USE_CBLAS)
+#elif defined(TFQ5_USE_CBLAS) || defined(TFQ5_USE_ROCBLAS)
 #include <cblas.h>
 using tfq5_lapack_int = int;
 extern "C" {
@@ -38,6 +38,73 @@ void dpotrf_(const char* uplo, const int* n, double* a, const int* lda, int* inf
 void dpotrs_(const char* uplo, const int* n, const int* nrhs, const double* a, const int* lda, double* b, const int* ldb, int* info);
 }
 #define TFQ5_HAS_BLAS 1
+#endif
+#ifdef TFQ5_USE_ROCBLAS
+#include "tfq5_rocblas.hpp"
+#else
+namespace tfq5_blas {
+inline void release_thread_resources() {}
+inline void pin_host_f32(const float*, size_t) {}
+inline void unpin_host_f32() {}
+struct ScopedGpuPinF32 {
+    ScopedGpuPinF32(const float*, size_t) {}
+};
+using ScopedPinHostMatrixF32 = ScopedGpuPinF32;
+#ifdef TFQ5_HAS_BLAS
+inline void sgemm_rm(
+    bool transA, bool transB, int M, int N, int K,
+    float alpha, const float* A, int lda, const float* B, int ldb,
+    float beta, float* C, int ldc
+) {
+    cblas_sgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
+                M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+inline void dgemm_rm(
+    bool transA, bool transB, int M, int N, int K,
+    double alpha, const double* A, int lda, const double* B, int ldb,
+    double beta, double* C, int ldc
+) {
+    cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
+                M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+inline void ssyrk_upper_trans_rm(
+    int N, int K, float alpha, const float* A, int lda, float beta, float* C, int ldc
+) {
+    cblas_ssyrk(CblasRowMajor, CblasUpper, CblasTrans, N, K, alpha, A, lda, beta, C, ldc);
+}
+inline void dpotrf_upper(int n, double* A, int lda, int* info) {
+    char uplo = 'U';
+    tfq5_lapack_int nn = (tfq5_lapack_int)n;
+    tfq5_lapack_int la = (tfq5_lapack_int)lda;
+    tfq5_lapack_int inf = 0;
+    dpotrf_(&uplo, &nn, A, &la, &inf);
+    if (info) *info = (int)inf;
+}
+inline void dpotrs_upper(int n, int nrhs, const double* A, int lda, double* B, int ldb, int* info) {
+    char uplo = 'U';
+    tfq5_lapack_int nn = (tfq5_lapack_int)n;
+    tfq5_lapack_int nr = (tfq5_lapack_int)nrhs;
+    tfq5_lapack_int la = (tfq5_lapack_int)lda;
+    tfq5_lapack_int lb = (tfq5_lapack_int)ldb;
+    tfq5_lapack_int inf = 0;
+    dpotrs_(&uplo, &nn, &nr, A, &la, B, &lb, &inf);
+    if (info) *info = (int)inf;
+}
+inline void dpotrf_solve_upper(int n, double* A, double* b, int* info) {
+    char uplo = 'U';
+    tfq5_lapack_int nn = (tfq5_lapack_int)n;
+    tfq5_lapack_int nr = 1;
+    tfq5_lapack_int inf = 0;
+    dpotrf_(&uplo, &nn, A, &nn, &inf);
+    if (inf != 0) {
+        if (info) *info = (int)inf;
+        return;
+    }
+    dpotrs_(&uplo, &nn, &nr, A, &nn, b, &nn, &inf);
+    if (info) *info = (int)inf;
+}
+#endif
+} // namespace tfq5_blas
 #endif
 #include "../generic/planner.hpp"
 #include "tfq5_format.hpp"
@@ -890,11 +957,8 @@ static inline bool prepare_rotated_hessian(
 #ifdef TFQ5_HAS_BLAS
         // Row-major lower-triangular L (H = L * L^T) is column-major upper-triangular U (H = U^T * U).
         out.C_chol = H_damp;
-        char uplo = 'U';
-        tfq5_lapack_int n = (tfq5_lapack_int)C;
-        tfq5_lapack_int lda = (tfq5_lapack_int)C;
-        tfq5_lapack_int info = 0;
-        dpotrf_(&uplo, &n, out.C_chol.data(), &lda, &info);
+        int info = 0;
+        tfq5_blas::dpotrf_upper((int)C, out.C_chol.data(), (int)C, &info);
         ok = (info == 0);
         if (ok) {
             for (uint32_t i = 0; i < C; ++i) {
@@ -982,8 +1046,8 @@ static inline void ldlq_matmul_EG_f32(
         return;
     }
 #ifdef TFQ5_HAS_BLAS
-    cblas_sgemm(
-        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+    tfq5_blas::sgemm_rm(
+        false, false,
         (int)R, 16, (int)rem_c,
         1.0f, E + (size_t)(c0 + 16u), (int)C,
         G, 16,
@@ -1022,20 +1086,20 @@ static inline void ldlq_refit_block_scales_H_f32(
     std::vector<float> WH((size_t)R * 128ull, 0.0f);
     std::vector<float> QH((size_t)R * 128ull, 0.0f);
 #ifdef TFQ5_HAS_BLAS
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128,
-                1.0f, w_rot_orig + c_blk, (int)C,
-                H_rot_f32 + (size_t)c_blk * C + c_blk, (int)C,
-                0.0f, WH.data(), 128);
+    tfq5_blas::sgemm_rm(false, false, (int)R, 128, 128,
+                        1.0f, w_rot_orig + c_blk, (int)C,
+                        H_rot_f32 + (size_t)c_blk * C + c_blk, (int)C,
+                        0.0f, WH.data(), 128);
     if (rem_bc > 0u) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, (int)rem_bc,
-                    1.0f, E + (size_t)(c_blk + 128u), (int)C,
-                    H_rot_f32 + (size_t)(c_blk + 128u) * C + c_blk, (int)C,
-                    1.0f, WH.data(), 128);
+        tfq5_blas::sgemm_rm(false, false, (int)R, 128, (int)rem_bc,
+                            1.0f, E + (size_t)(c_blk + 128u), (int)C,
+                            H_rot_f32 + (size_t)(c_blk + 128u) * C + c_blk, (int)C,
+                            1.0f, WH.data(), 128);
     }
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128,
-                1.0f, Q_blk, 128,
-                H_rot_f32 + (size_t)c_blk * C + c_blk, (int)C,
-                0.0f, QH.data(), 128);
+    tfq5_blas::sgemm_rm(false, false, (int)R, 128, 128,
+                        1.0f, Q_blk, 128,
+                        H_rot_f32 + (size_t)c_blk * C + c_blk, (int)C,
+                        0.0f, QH.data(), 128);
 #else
     for (uint32_t r = 0; r < R; ++r) {
         const float* wr = w_rot_orig + (size_t)r * C + c_blk;
@@ -1104,8 +1168,8 @@ static inline void ldlq_matmul_EG(
         return;
     }
 #ifdef TFQ5_HAS_BLAS
-    cblas_dgemm(
-        CblasRowMajor, CblasNoTrans, CblasNoTrans,
+    tfq5_blas::dgemm_rm(
+        false, false,
         (int)R, 16, (int)rem_c,
         1.0, E + (size_t)(c0 + 16u), (int)C,
         G, 16,
@@ -1159,14 +1223,14 @@ static inline void ldlq_refit_block_scales_H(
     std::vector<double> WH((size_t)R * 128ull, 0.0);
     std::vector<double> QH((size_t)R * 128ull, 0.0);
 #ifdef TFQ5_HAS_BLAS
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128, 1.0, W_d.data(), 128, H_bb.data(), 128, 0.0, WH.data(), 128);
+    tfq5_blas::dgemm_rm(false, false, (int)R, 128, 128, 1.0, W_d.data(), 128, H_bb.data(), 128, 0.0, WH.data(), 128);
     if (rem_bc > 0u) {
-        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, (int)rem_bc, 1.0,
-                    E + (size_t)(c_blk + 128u), (int)C,
-                    H_rot + (size_t)(c_blk + 128u) * C + c_blk, (int)C,
-                    1.0, WH.data(), 128);
+        tfq5_blas::dgemm_rm(false, false, (int)R, 128, (int)rem_bc, 1.0,
+                            E + (size_t)(c_blk + 128u), (int)C,
+                            H_rot + (size_t)(c_blk + 128u) * C + c_blk, (int)C,
+                            1.0, WH.data(), 128);
     }
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)R, 128, 128, 1.0, Q_d.data(), 128, H_bb.data(), 128, 0.0, QH.data(), 128);
+    tfq5_blas::dgemm_rm(false, false, (int)R, 128, 128, 1.0, Q_d.data(), 128, H_bb.data(), 128, 0.0, QH.data(), 128);
 #else
     for (uint32_t r = 0; r < R; ++r) {
         const double* wr = &W_d[(size_t)r * 128ull];
@@ -1850,19 +1914,19 @@ static inline void polish_chunk_2step(
 #ifdef TFQ5_HAS_BLAS
             if (H_raw_f32) {
                 if (!WH_precomp) {
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, (int)C, 1.0f, W_rb, (int)C, H_raw_f32, (int)C, 0.0f, QH_f.data(), (int)C);
+                    tfq5_blas::sgemm_rm(false, false, 128, (int)C, (int)C, 1.0f, W_rb, (int)C, H_raw_f32, (int)C, 0.0f, QH_f.data(), (int)C);
                     for (size_t idx = 0; idx < (size_t)128u * C; ++idx) WH[idx] = (double)QH_f[idx];
                 }
                 for (size_t idx = 0; idx < (size_t)128u * C; ++idx) W_hat_f[idx] = (float)W_hat[idx];
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, (int)C, 1.0f, W_hat_f.data(), (int)C, H_raw_f32, (int)C, 0.0f, QH_f.data(), (int)C);
+                tfq5_blas::sgemm_rm(false, false, 128, (int)C, (int)C, 1.0f, W_hat_f.data(), (int)C, H_raw_f32, (int)C, 0.0f, QH_f.data(), (int)C);
                 for (size_t idx = 0; idx < (size_t)128u * C; ++idx) QH[idx] = (double)QH_f[idx];
             } else {
                 if (!WH_precomp) {
                     std::vector<double> W_rb_d((size_t)128u * C);
                     for (size_t idx = 0; idx < (size_t)128u * C; ++idx) W_rb_d[idx] = (double)W_rb[idx];
-                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, (int)C, 1.0, W_rb_d.data(), (int)C, H_raw, (int)C, 0.0, WH.data(), (int)C);
+                    tfq5_blas::dgemm_rm(false, false, 128, (int)C, (int)C, 1.0, W_rb_d.data(), (int)C, H_raw, (int)C, 0.0, WH.data(), (int)C);
                 }
-                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, (int)C, 1.0, W_hat.data(), (int)C, H_raw, (int)C, 0.0, QH.data(), (int)C);
+                tfq5_blas::dgemm_rm(false, false, 128, (int)C, (int)C, 1.0, W_hat.data(), (int)C, H_raw, (int)C, 0.0, QH.data(), (int)C);
             }
 #else
             for (uint32_t rr = 0; rr < 128u; ++rr) {
@@ -1929,9 +1993,9 @@ static inline void polish_chunk_2step(
 #ifdef TFQ5_HAS_BLAS
                     if (H_raw_f32) {
                         for (size_t idx = 0; idx < 128u * 128u; ++idx) A_bc_f[idx] = (float)A_bc[idx];
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, 128, 128,
-                                    1.0f, A_bc_f.data(), 128, H_raw_f32 + (size_t)c0 * C + c0, (int)C,
-                                    0.0f, AH_bc_f.data(), 128);
+                        tfq5_blas::sgemm_rm(false, false, 128, 128, 128,
+                                            1.0f, A_bc_f.data(), 128, H_raw_f32 + (size_t)c0 * C + c0, (int)C,
+                                            0.0f, AH_bc_f.data(), 128);
                         for (uint32_t rr = 0; rr < 128u; ++rr) {
                             const double* arow = &A_bc[(size_t)rr * 128u];
                             const float* ahrow = &AH_bc_f[(size_t)rr * 128u];
@@ -1943,9 +2007,9 @@ static inline void polish_chunk_2step(
                             }
                         }
                     } else {
-                        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, 128, 128,
-                                    1.0, A_bc.data(), 128, H_raw + (size_t)c0 * C + c0, (int)C,
-                                    0.0, AH_bc.data(), 128);
+                        tfq5_blas::dgemm_rm(false, false, 128, 128, 128,
+                                            1.0, A_bc.data(), 128, H_raw + (size_t)c0 * C + c0, (int)C,
+                                            0.0, AH_bc.data(), 128);
                         for (uint32_t rr = 0; rr < 128u; ++rr) {
                             const double* arow = &A_bc[(size_t)rr * 128u];
                             const double* ahrow = &AH_bc[(size_t)rr * 128u];
@@ -1992,14 +2056,14 @@ static inline void polish_chunk_2step(
                             if (use_h) {
 #ifdef TFQ5_HAS_BLAS
                                 if (H_raw_f32) {
-                                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, 128,
-                                                (float)ds, A_bc_f.data(), 128, H_raw_f32 + (size_t)c0 * C, (int)C,
-                                                0.0f, QH_f.data(), (int)C);
+                                    tfq5_blas::sgemm_rm(false, false, 128, (int)C, 128,
+                                                        (float)ds, A_bc_f.data(), 128, H_raw_f32 + (size_t)c0 * C, (int)C,
+                                                        0.0f, QH_f.data(), (int)C);
                                     for (size_t idx = 0; idx < (size_t)128u * C; ++idx) QH[idx] += (double)QH_f[idx];
                                 } else {
-                                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, 128, (int)C, 128,
-                                                ds, A_bc.data(), 128, H_raw + (size_t)c0 * C, (int)C,
-                                                1.0, QH.data(), (int)C);
+                                    tfq5_blas::dgemm_rm(false, false, 128, (int)C, 128,
+                                                        ds, A_bc.data(), 128, H_raw + (size_t)c0 * C, (int)C,
+                                                        1.0, QH.data(), (int)C);
                                 }
 #else
                                 for (uint32_t rr = 0; rr < 128u; ++rr) {
@@ -2170,14 +2234,14 @@ static inline bool polish_su_exact_H(
         std::vector<float> M_f((size_t)orig_R * C);
         for (size_t idx = 0; idx < (size_t)orig_R * C; ++idx) M_f[idx] = (float)M[idx];
         std::vector<float> G_M_f((size_t)C * C, 0.0f);
-        cblas_ssyrk(CblasRowMajor, CblasUpper, CblasTrans, (int)C, (int)orig_R, 1.0f, M_f.data(), (int)C, 0.0f, G_M_f.data(), (int)C);
+        tfq5_blas::ssyrk_upper_trans_rm((int)C, (int)orig_R, 1.0f, M_f.data(), (int)C, 0.0f, G_M_f.data(), (int)C);
         for (uint32_t i = 0; i < C; ++i) {
             for (uint32_t j = i; j < C; ++j) G_M[(size_t)i * C + j] = (double)G_M_f[(size_t)i * C + j];
         }
     }
     if (!WH_precomp) {
         WH_local.assign((size_t)orig_R * C, 0.0);
-        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)orig_R, (int)C, (int)C, 1.0, W_d.data(), (int)C, H_raw, (int)C, 0.0, WH_local.data(), (int)C);
+        tfq5_blas::dgemm_rm(false, false, (int)orig_R, (int)C, (int)C, 1.0, W_d.data(), (int)C, H_raw, (int)C, 0.0, WH_local.data(), (int)C);
         WH_ptr = WH_local.data();
     }
 #else
@@ -2266,13 +2330,8 @@ static inline bool polish_su_exact_H(
         su_opt[c] = b[c] + lam * su_old[c];
     }
 #ifdef TFQ5_HAS_BLAS
-    char uplo = 'U';
-    tfq5_lapack_int n = (tfq5_lapack_int)C;
-    tfq5_lapack_int nrhs = 1;
-    tfq5_lapack_int info = 0;
-    dpotrf_(&uplo, &n, A_reg.data(), &n, &info);
-    if (info != 0) return false;
-    dpotrs_(&uplo, &n, &nrhs, A_reg.data(), &n, su_opt.data(), &n, &info);
+    int info = 0;
+    tfq5_blas::dpotrf_solve_upper((int)C, A_reg.data(), su_opt.data(), &info);
     if (info != 0) return false;
 #else
     std::vector<double> L((size_t)C * C, 0.0);

@@ -767,6 +767,7 @@ int main(int argc, char** argv) {
             const double* U_ptr = nullptr;
             const double* WH_ptr = nullptr;
             const float* H_f32_ptr = use_ldlq ? ph_ptr->H_raw_f32.data() : nullptr;
+            tfq5_blas::ScopedGpuPinF32 pin_hraw(H_f32_ptr, use_ldlq ? (size_t)pad_C * pad_C : 0ull);
             if (do_polish_su && use_ldlq && has_su_sv) {
                 U_pre.resize((size_t)pad_R * pad_C);
                 double U_blk[128 * 128];
@@ -784,8 +785,8 @@ int main(int argc, char** argv) {
                 U_ptr = U_pre.data();
 #ifdef TFQ5_HAS_BLAS
                 std::vector<float> WH_f((size_t)pad_R * pad_C);
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)pad_R, (int)pad_C, (int)pad_C,
-                            1.0f, W_src.data(), (int)pad_C, H_f32_ptr, (int)pad_C, 0.0f, WH_f.data(), (int)pad_C);
+                tfq5_blas::sgemm_rm(false, false, (int)pad_R, (int)pad_C, (int)pad_C,
+                                    1.0f, W_src.data(), (int)pad_C, H_f32_ptr, (int)pad_C, 0.0f, WH_f.data(), (int)pad_C);
                 WH_pre.resize((size_t)pad_R * pad_C);
                 for (size_t idx = 0; idx < (size_t)pad_R * pad_C; ++idx) WH_pre[idx] = (double)WH_f[idx];
                 WH_ptr = WH_pre.data();
@@ -1055,6 +1056,10 @@ int main(int argc, char** argv) {
         }
 
         const bool do_polish_su = (polish_su_opt == 1) || (polish_su_opt < 0 && do_polish && has_su_sv);
+        tfq5_blas::ScopedGpuPinF32 pin_hraw_gu(
+            do_polish ? ph.H_raw_f32.data() : nullptr,
+            do_polish ? (size_t)pad_C * pad_C : 0ull
+        );
         for (int k = 0; k < 2; ++k) {
             MatrixOut& out = *outs[k];
             tfq5::Tfp5TensorMeta& m = out.meta;
@@ -1082,8 +1087,8 @@ int main(int argc, char** argv) {
                     U_ptr = U_pre.data();
 #ifdef TFQ5_HAS_BLAS
                     std::vector<float> WH_f((size_t)pad_R * pad_C);
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)pad_R, (int)pad_C, (int)pad_C,
-                                1.0f, W_src.data(), (int)pad_C, H_f32_ptr, (int)pad_C, 0.0f, WH_f.data(), (int)pad_C);
+                    tfq5_blas::sgemm_rm(false, false, (int)pad_R, (int)pad_C, (int)pad_C,
+                                        1.0f, W_src.data(), (int)pad_C, H_f32_ptr, (int)pad_C, 0.0f, WH_f.data(), (int)pad_C);
                     WH_pre.resize((size_t)pad_R * pad_C);
                     for (size_t idx = 0; idx < (size_t)pad_R * pad_C; ++idx) WH_pre[idx] = (double)WH_f[idx];
                     WH_ptr = WH_pre.data();
@@ -1497,5 +1502,6 @@ int main(int argc, char** argv) {
         if (ws.d_cost) cudaFree(ws.d_cost);
         if (ws.stream) cudaStreamDestroy(ws.stream);
     }
+    tfq5_blas::release_thread_resources();
     return 0;
 }

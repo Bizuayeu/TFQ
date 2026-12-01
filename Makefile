@@ -17,15 +17,21 @@ HIPCC     ?= hipcc
 HIP_ARCH  ?= gfx942
 HIPFLAGS  := -O3 -std=c++17 --offload-arch=$(HIP_ARCH)
 HIP_ENC_FLAGS := -O3 -std=c++17 --offload-arch=$(HIP_ARCH) -ffp-contract=off -fno-fast-math
-# Portable CBLAS/LAPACK for TFQ5 Hessian LDLQ/polish on Linux:
-#   HIP defaults ON (disable via USE_CBLAS=0); CUDA defaults OFF for minimal CI (enable via USE_CBLAS=1).
-CBLAS_CFLAGS   ?=
-CBLAS_LIBS     ?= -lopenblas -llapack
-HIP_USE_CBLAS  ?= $(if $(USE_CBLAS),$(USE_CBLAS),1)
-CUDA_USE_CBLAS ?= $(if $(USE_CBLAS),$(USE_CBLAS),0)
+# Portable CBLAS/LAPACK (+ AMD rocBLAS/rocSOLVER) for TFQ5 Hessian LDLQ/polish on Linux:
+#   HIP defaults ON (disable CBLAS via USE_CBLAS=0; disable GPU rocBLAS/rocSOLVER via HIP_USE_ROCBLAS=0).
+#   CUDA defaults OFF for minimal CI (enable via USE_CBLAS=1).
+CBLAS_CFLAGS    ?=
+CBLAS_LIBS      ?= -lopenblas -llapack
+HIP_USE_CBLAS   ?= $(if $(USE_CBLAS),$(USE_CBLAS),1)
+HIP_USE_ROCBLAS ?= 1
+CUDA_USE_CBLAS  ?= $(if $(USE_CBLAS),$(USE_CBLAS),0)
 ifeq ($(HIP_USE_CBLAS),1)
 HIP_BLAS_CFLAGS := -DTFQ5_USE_CBLAS $(CBLAS_CFLAGS)
 HIP_BLAS_LIBS   := $(CBLAS_LIBS)
+ifeq ($(HIP_USE_ROCBLAS),1)
+HIP_BLAS_CFLAGS += -DTFQ5_USE_ROCBLAS
+HIP_BLAS_LIBS   += -lrocblas -lrocsolver
+endif
 else
 HIP_BLAS_CFLAGS :=
 HIP_BLAS_LIBS   :=
@@ -233,10 +239,10 @@ $(BUILD)/tfq4-e8-bench: src/tools/tfq4_e8_bench.cu | $(BUILD)
 # --- AMD ROCm / HIP Targets (CDNA3 gfx942 MI300X, CDNA2 gfx90a MI250, RDNA3/4 gfx1100/gfx1200) ---
 hip: tools $(BUILD)/tfq5-convert-hip $(BUILD)/tfq5-moe-convert-hip $(BUILD)/tfq3-hip-test
 
-$(BUILD)/tfq5-convert-hip: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-convert-hip: src/converters/tfq/convert.cu src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
-$(BUILD)/tfq5-moe-convert-hip: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
+$(BUILD)/tfq5-moe-convert-hip: src/converters/tfq/convert_moe.cu src/converters/tfq/tfq5_moe_common.hpp src/converters/tfq/tfq5_common.hpp src/converters/tfq/tfq5_rocblas.hpp src/converters/tfq/tfq5_conv_kernels.cuh src/converters/tfq/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
 	$(HIPCC) $(HIP_ENC_FLAGS) -pthread $(HIP_BLAS_CFLAGS) -x hip $< -o $@ $(HIP_BLAS_LIBS)
 
 $(BUILD)/tfq3-hip-test: src/tools/tfq3_hip_bench.hip src/kernels/hip/tfq3_hip.h | $(BUILD)
