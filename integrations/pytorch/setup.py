@@ -6,7 +6,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 
 setup(
     name="tfq3_cuda_ext",
-    version="4.1.1",
+    version="4.2.0",
     description="PyTorch CUDA extension for TFQ5 (1.5..5.0 bpw Trellis), TFQ4-E8P (2.00/2.25 bpw), and TFQ3 (3/4/5-bit dense & routed MoE)",
     ext_modules=[
         CUDAExtension(

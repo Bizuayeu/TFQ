@@ -967,6 +967,27 @@ def test_unified_tfq_cli_and_tiers() -> None:
         assert "--bits 4.5" in proc_moe.stdout
         assert "--mode uniform" in proc_moe.stdout
 
+        # MoE Hessian-LDLQ + polish-su + staged conversion forwarding via `tfq`
+        hess_dir = Path(tmp) / "moe-hess"
+        hess_dir.mkdir()
+        proc_moe_h = subprocess.run(
+            [
+                bin_tfq, str(moe_dir), "--tier", "compact",
+                "--hessian-dir", str(hess_dir), "--damp", "0.01",
+                "--polish", "--polish-su", "--stage", "gu", "--threads", "16",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "tfq5-moe-convert" in proc_moe_h.stdout
+        assert "--hessian-dir" in proc_moe_h.stdout
+        assert "--damp 0.01" in proc_moe_h.stdout
+        assert "--polish-su" in proc_moe_h.stdout
+        assert "--stage gu" in proc_moe_h.stdout
+        assert "--threads 16" in proc_moe_h.stdout
+
         # Multi-tier pull via `tfq pull --tier ultra|pro|tfq-45|40|micro|512g`
         rng = np.random.default_rng(777)
         pwv5_bytes = Path(PWV5_CANON).read_bytes()

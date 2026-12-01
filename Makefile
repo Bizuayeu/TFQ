@@ -140,7 +140,7 @@ $(BUILD)/tfq4-metal-test.metallib: src/kernels/metal/tfq4_metal.metal | $(BUILD)
 	@rm -f $(BUILD)/tfq4_metal.air
 
 $(BUILD)/tfq5-convert: src/converters/tfq5/convert.mm src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(OBJCXX) -ffp-contract=off $< -o $@
+	$(OBJCXX) -ffp-contract=off -DTFQ5_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -framework Accelerate $< -o $@
 
 $(BUILD)/tfq5-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
 	$(METAL) $(METAL_ENC_FLAGS) -c $< -o $(BUILD)/tfq5_convert.air
@@ -148,7 +148,7 @@ $(BUILD)/tfq5-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
 	@rm -f $(BUILD)/tfq5_convert.air
 
 $(BUILD)/tfq5-moe-convert: src/converters/tfq5/convert_moe.mm src/converters/tfq5/tfq5_moe_common.hpp src/converters/tfq5/tfq5_common.hpp src/converters/tfq5/tfq5_format.hpp src/converters/generic/planner.hpp src/converters/tfq_xxh64.hpp | $(BUILD)
-	$(OBJCXX) -ffp-contract=off $< -o $@
+	$(OBJCXX) -ffp-contract=off -DTFQ5_USE_ACCELERATE -DACCELERATE_NEW_LAPACK -framework Accelerate $< -o $@
 
 $(BUILD)/tfq5-moe-convert.metallib: src/converters/tfq5/convert.metal | $(BUILD)
 	$(METAL) $(METAL_ENC_FLAGS) -c $< -o $(BUILD)/tfq5_moe_convert.air

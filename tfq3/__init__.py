@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 
-__version__ = "4.1.1"
+__version__ = "4.2.0"
 
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_PKG_DIR)

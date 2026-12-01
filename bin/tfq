@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified `tfq` CLI entrypoint — defaults to the TFQ v5 golden-angle trellis engine
+# Unified `tfq` CLI entrypoint — defaults to the TFQ Weyl golden-angle trellis engine
 # with quality tiers (ultra, pro, balanced, compact, micro) and hardware-envelope fitting.
 set -euo pipefail
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tfq3"
-version = "4.1.1"
+version = "4.2.0"
 description = "TensorFold Native Quantization (TFQ5 1.5..5.0 bpw Weyl-Golden-Angle Trellis, TFQ4 E8P, TFQ3 3/4/5-bit, Metal & CUDA)"
 readme = "README.md"
 license = {text = "Apache-2.0"}

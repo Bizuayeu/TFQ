@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TFQ3_VERSION="4.1.1"
+TFQ3_VERSION="4.2.0"
 CLI_NAME="${TFQ_CLI_NAME:-tfq3}"
 
 usage() {
@@ -19,7 +19,7 @@ Tiers (no "bit" jargon required):
 Usage:
   ${CLI_NAME} <MODEL> [options]              Convert a model directory or HF repo id to TFQ
   ${CLI_NAME} convert <MODEL> [options]      Same as above
-  ${CLI_NAME} knapsack --model DIR [options] Solve 0.5-step Hessian-KL knapsack -> tfq5_rate_plan.json
+  ${CLI_NAME} knapsack --model DIR [options] Solve 0.5-step Hessian-KL knapsack -> rate_plan.json
   ${CLI_NAME} pull <REPO_OR_URL> [options]   Pull a TFQ tier (ultra|pro|balanced|compact|micro), grade (45|40|25), or budget (512g) + TP rank over HTTP Range
   ${CLI_NAME} profile-build <REPO_DIR> [opt] Build tfq_profiles.json (tfq-profiles-v1) from multi-tier TFQ shards
   ${CLI_NAME} inspect [-v] <TFQ_DIR>         Validate and inspect a TFQ checkpoint
@@ -27,29 +27,34 @@ Usage:
   ${CLI_NAME} --version | --help
 
 Options:
-  -o, --out DIR              Output directory (default: <model>-TFQ, or <model>-TFQ3/TFQ4/TFQ5)
+  -o, --out DIR              Output directory (default: <model>-TFQ, or legacy <model>-TFQ3/TFQ4)
   --tier NAME                TFQ tier or grade: ultra|pro|balanced|compact|micro|nano|max|45|40|35|30|25|20|15|tfq-45
-  --format FMT               Engine selector: tfq (v5 trellis, default for tfq) | tfq5 | tfq4 | tfq3
+  --format FMT               Engine selector: tfq (Golden-Angle trellis, default for tfq) | tfq4 | tfq3
   --family NAME              auto | generic | moe | qwen27 | flashnext | glm | inkling2 | ernie (default: auto)
   --profile PROFILE          Tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)
   --bits N                   Explicit density: 1.5|2|2.25|2.5|3|3.5|4|4.5|5 (or use --tier)
   --quality MODE             TFQ trellis search quality: exact | fast (default: exact)
-  --eq MODE                  TFQ block equalization: none | signs | sinkhorn (default: sinkhorn)
-  --hessian-dir DIR          Optional calibration Hessian directory (for LDLQ quantization)
+  --eq MODE                  TFQ block equalization: none | signs | sinkhorn | heq (default: sinkhorn)
+  --hessian-dir DIR          Optional calibration Hessian directory (for Block-16 LDLQ-H quantization)
+  --damp F                   Hessian Cholesky damping fraction (default: 0.01)
   --target-bpw F             TFQ 0.5-step knapsack target density (e.g. 2.5)
   --target-gib GB            Fit total checkpoint into GB via sensitivity allocation (accepts 512 or 512g)
   --mixed-rowblk             TFQ per-128-row-block mixed widths (FLAG_PER_ROWBLK_RATE)
-  --rate-plan JSON           TFQ precomputed tfq5_rate_plan.json from knapsack
+  --rate-plan JSON           TFQ precomputed rate plan JSON from knapsack
   --min-bits F / --max-bits  TFQ knapsack rate clamp bounds (default: 1.5 .. 5.0)
   --polish / --no-polish     TFQ 2-step coordinate-descent scale polish (default ON for sinkhorn/Hessian)
+  --polish-su / --no-polish-su Exact Hessian input-scale (su) polish for MoE LDLQ-H (default ON w/ --polish + Hessian)
   --moe-mode MODE            TFQ MoE heat mode: uniform | heat43525 | heat4325 | heat35325 | heat43 | heat32
   --proj-bits G,U,D          TFQ MoE per-projection densities (e.g. 2.5,2.5,3.0)
   --down-boost               TFQ MoE +0.5 boost on down projections
   --layers S E               TFQ MoE layer range [S..E]
+  --stage MODE               TFQ MoE sequential stage: all | gu | down (use --merge-gu with down)
+  --merge-gu FILE            TFQ MoE gate+up shard to merge during --stage down
+  --threads N                CPU worker threads for MoE Hessian LDLQ & polish
   --max-experts N            TFQ MoE cap on experts per layer
   --fit auto|GB              Auto-size to local GPU memory budget (or explicit e.g. 512g)
   --residual MODE            Qwen3.8-27B residual precision: auto | bf16 | q8 (default: auto)
-  --head-bits N              lm_head density: 0|1.5..5 (default: 0 for TFQ v5, 4 for legacy TFQ3)
+  --head-bits N              lm_head density: 0|1.5..5 (default: 0 for TFQ, 4 for legacy TFQ3)
   --ple-bits N               Qwen3.8-Flash-Next PLE bits: 3 | 4 (default: 3)
   --quantize-vision          Also quantize vision tower linears (generic converter)
   --quantize-drafter         Quantize standalone DFlash2 / DSpine drafter checkpoint
@@ -399,6 +404,7 @@ run_convert() {
     local quality_mode=""
     local eq_mode=""
     local hessian_dir=""
+    local damp_frac=""
     local target_bpw=""
     local target_gib=""
     local mixed_rowblk=0
@@ -406,7 +412,11 @@ run_convert() {
     local min_bits=""
     local max_bits=""
     local polish_flag=""
+    local polish_su_flag=""
     local moe_mode=""
+    local moe_stage=""
+    local merge_gu=""
+    local moe_threads=""
     local proj_bits=""
     local down_boost=0
     local moe_layer_s=""
@@ -441,8 +451,9 @@ run_convert() {
             --profile) [ $# -ge 2 ] || die "--profile requires a tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)"; profile="$2"; shift 2 ;;
             --bits) [ $# -ge 2 ] || die "--bits requires 1.5|2|2.25|2.5|3|3.5|4|4.5|5"; bits_override="$2"; shift 2 ;;
             --quality) [ $# -ge 2 ] || die "--quality requires exact|fast"; quality_mode="$2"; shift 2 ;;
-            --eq) [ $# -ge 2 ] || die "--eq requires none|signs|sinkhorn"; eq_mode="$2"; shift 2 ;;
+            --eq) [ $# -ge 2 ] || die "--eq requires none|signs|sinkhorn|heq"; eq_mode="$2"; shift 2 ;;
             --hessian-dir) [ $# -ge 2 ] || die "--hessian-dir requires a directory"; hessian_dir="$2"; shift 2 ;;
+            --damp) [ $# -ge 2 ] || die "--damp requires a fraction (e.g. 0.01)"; damp_frac="$2"; shift 2 ;;
             --target-bpw) [ $# -ge 2 ] || die "--target-bpw requires a number (e.g. 2.5)"; target_bpw="$2"; shift 2 ;;
             --target-gib) [ $# -ge 2 ] || die "--target-gib requires GB (e.g. 512 or 512g)"; target_gib="$(strip_gib_suffix "$2")"; shift 2 ;;
             --mixed-rowblk) mixed_rowblk=1; shift ;;
@@ -451,7 +462,12 @@ run_convert() {
             --max-bits) [ $# -ge 2 ] || die "--max-bits requires 1.5..5.0"; max_bits="$2"; shift 2 ;;
             --polish) polish_flag="--polish"; shift ;;
             --no-polish) polish_flag="--no-polish"; shift ;;
-            --moe-mode) [ $# -ge 2 ] || die "--moe-mode requires a TFQ5 MoE mode"; moe_mode="$2"; shift 2 ;;
+            --polish-su) polish_su_flag="--polish-su"; shift ;;
+            --no-polish-su) polish_su_flag="--no-polish-su"; shift ;;
+            --moe-mode) [ $# -ge 2 ] || die "--moe-mode requires a TFQ MoE mode"; moe_mode="$2"; shift 2 ;;
+            --stage) [ $# -ge 2 ] || die "--stage requires all|gu|down"; moe_stage="$2"; shift 2 ;;
+            --merge-gu) [ $# -ge 2 ] || die "--merge-gu requires a shard file"; merge_gu="$2"; shift 2 ;;
+            --threads) [ $# -ge 2 ] || die "--threads requires N"; moe_threads="$2"; shift 2 ;;
             --proj-bits) [ $# -ge 2 ] || die "--proj-bits requires G,U,D"; proj_bits="$2"; shift 2 ;;
             --down-boost) down_boost=1; shift ;;
             --layers) [ $# -ge 3 ] || die "--layers requires S E"; moe_layer_s="$2"; moe_layer_e="$3"; shift 3 ;;
@@ -499,7 +515,8 @@ run_convert() {
         [ -z "$format_opt" ] && format_opt="tfq5"
     fi
     case "$quality_mode" in ""|exact|fast) ;; *) die "invalid --quality '${quality_mode}' (expected exact or fast)" ;; esac
-    case "$eq_mode" in ""|none|signs|sinkhorn) ;; *) die "invalid --eq '${eq_mode}' (expected none, signs, or sinkhorn)" ;; esac
+    case "$eq_mode" in ""|none|signs|sinkhorn|heq) ;; *) die "invalid --eq '${eq_mode}' (expected none, signs, sinkhorn, or heq)" ;; esac
+    case "$moe_stage" in ""|all|gu|down) ;; *) die "invalid --stage '${moe_stage}' (expected all, gu, or down)" ;; esac
     case "$bits_override" in ""|1.5|2|2.0|2.25|225|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) ;; *) die "invalid --bits '${bits_override}' (expected 1.5, 2, 2.25, 2.5, 3, 3.5, 4, 4.5, or 5)" ;; esac
 
     local is_tfq5=0
@@ -517,7 +534,7 @@ run_convert() {
             2|2.0|2.25|225) is_tfq4=1 ;;
         esac
         case "$table_kind" in e8p1024|e8p-1024|true-e8p-1024|3) is_tfq4=1 ;; esac
-        if [ "$is_tfq4" -eq 0 ] && { [ -n "$quality_mode" ] || [ -n "$eq_mode" ] || [ -n "$target_bpw" ] || [ "$mixed_rowblk" -eq 1 ] || [ -n "$rate_plan" ] || [ -n "$polish_flag" ] || [ -n "$moe_mode" ]; }; then
+        if [ "$is_tfq4" -eq 0 ] && { [ -n "$quality_mode" ] || [ -n "$eq_mode" ] || [ -n "$target_bpw" ] || [ "$mixed_rowblk" -eq 1 ] || [ -n "$rate_plan" ] || [ -n "$polish_flag" ] || [ -n "$polish_su_flag" ] || [ -n "$moe_mode" ] || [ -n "$moe_stage" ]; }; then
             is_tfq5=1
         fi
     fi
@@ -525,12 +542,12 @@ run_convert() {
     if [ "$is_tfq5" -eq 1 ]; then
         case "$bits_override" in
             ""|1.5|2|2.0|2.5|3|3.0|3.5|4|4.0|4.5|5|5.0) ;;
-            *) die "invalid --bits '${bits_override}' for TFQ5 (expected 1.5, 2, 2.5, 3, 3.5, 4, 4.5, or 5)" ;;
+            *) die "invalid --bits '${bits_override}' for TFQ (expected 1.5, 2, 2.5, 3, 3.5, 4, 4.5, or 5)" ;;
         esac
     elif [ "$is_tfq4" -eq 0 ]; then
         case "$bits_override" in
             ""|3|3.0|4|4.0|5|5.0) ;;
-            *) die "invalid --bits '${bits_override}' for TFQ3 (expected 3, 4, or 5; use --format tfq5 for half-bit rates)" ;;
+            *) die "invalid --bits '${bits_override}' for TFQ3 (expected 3, 4, or 5; use --format tfq for half-bit rates)" ;;
         esac
     fi
 
@@ -640,12 +657,12 @@ run_convert() {
                 [ "$quantize_vision" -eq 1 ] && g_flags+=(--quantize-vision)
                 [ "$quantize_drafter" -eq 1 ] && g_flags+=(--quantize-drafter)
                 [ "$quantize_embed" -eq 1 ] && g_flags+=(--quantize-embed)
-                echo "  format:   TFQ5 (${tfq5_bits} bpw, quality=${tfq5_quality}, eq=${tfq5_eq})"
+                echo "  format:   ${fmt_tag} (${tfq5_bits} bpw, quality=${tfq5_quality}, eq=${tfq5_eq})"
                 [ -n "$hessian_dir" ] && echo "  hessian:  ${hessian_dir}"
                 echo ""
-                echo "=== [1/2] Quantizing & packaging model (TFQ5 Trellis ${tfq5_bits} bpw) ==="
+                echo "=== [1/2] Quantizing & packaging model (${fmt_tag} Trellis ${tfq5_bits} bpw) ==="
                 run_cmd "$conv_bin" "${g_flags[@]}"
-                echo "=== [2/2] Validating TFQ5 checkpoint ==="
+                echo "=== [2/2] Validating ${fmt_tag} checkpoint ==="
                 run_cmd "$inspect_bin" "$out_dir"
             elif [ "$is_tfq4" -eq 1 ]; then
                 local tfq4_head_bits="0"
@@ -722,17 +739,24 @@ run_convert() {
             [ "$down_boost" -eq 1 ] && m_flags+=(--down-boost)
             [ "$mixed_rowblk" -eq 1 ] && m_flags+=(--mixed-rowblk)
             [ -n "$rate_plan" ] && m_flags+=(--rate-plan "${rate_plan/#\~/$HOME}")
+            [ -n "$hessian_dir" ] && m_flags+=(--hessian-dir "${hessian_dir/#\~/$HOME}")
+            [ -n "$damp_frac" ] && m_flags+=(--damp "$damp_frac")
             [ -n "$min_bits" ] && m_flags+=(--min-bits "$min_bits")
             [ -n "$max_bits" ] && m_flags+=(--max-bits "$max_bits")
             [ -n "$polish_flag" ] && m_flags+=("$polish_flag")
+            [ -n "$polish_su_flag" ] && m_flags+=("$polish_su_flag")
+            [ -n "$moe_stage" ] && m_flags+=(--stage "$moe_stage")
+            [ -n "$merge_gu" ] && m_flags+=(--merge-gu "${merge_gu/#\~/$HOME}")
+            [ -n "$moe_threads" ] && m_flags+=(--threads "$moe_threads")
             [ -n "$max_experts" ] && m_flags+=(--max-experts "$max_experts")
             [ -n "$trace_file" ] && m_flags+=(--trace "$trace_file")
             [ "$skip_existing" -eq 1 ] && m_flags+=(--skip-existing)
-            echo "  format:   TFQ5 Frontier MoE (mode=${tfq5_moe_mode}, bits=${tfq5_bits}, quality=${tfq5_quality}, eq=${tfq5_eq})"
+            echo "  format:   ${fmt_tag} Frontier MoE (mode=${tfq5_moe_mode}, bits=${tfq5_bits}, quality=${tfq5_quality}, eq=${tfq5_eq})"
+            [ -n "$hessian_dir" ] && echo "  hessian:  ${hessian_dir}"
             echo ""
-            echo "=== [1/2] Quantizing MoE experts (TFQ5 -> moe_L*.tffp5) ==="
+            echo "=== [1/2] Quantizing MoE experts (${fmt_tag} -> moe_L*.tffp5) ==="
             run_cmd "$conv_bin" "${m_flags[@]}"
-            echo "=== [2/2] Validating TFQ5 MoE shards ==="
+            echo "=== [2/2] Validating ${fmt_tag} MoE shards ==="
             run_cmd "$inspect_bin" "$out_dir"
             ;;
         qwen27)

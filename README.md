@@ -1,43 +1,46 @@
 <p align="center">
-  <img src="assets/tfq3-header.png" alt="TensorFold TFQ3 — 3 · 4 · 5-Bit Vector Quantization for Metal and CUDA" width="100%">
+  <img src="assets/tfq-header.jpg" alt="TensorFold TFQ — Ultra · Pro · Balanced · Compact · Micro — One Checkpoint for Metal and CUDA" width="100%">
 </p>
 
 # TFQ — TensorFold Native Quantization
 
 **Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Single-Repo HTTP Range Pull · PyTorch / Hugging Face / vLLM & TensorFold**
 
-**TFQ** (powered by the v5 Weyl Golden-Angle 16-bit Gaussian trellis engine, with legacy v3/v4 checkpoints supported transparently) gives every model clean quality tiers and automatic hardware-memory fitting — **without "4-bit" guesswork**:
+**TFQ** (powered by TensorFold's Weyl Golden-Angle 16-bit Gaussian trellis engine, with legacy `TFQ3` / `TFQ4` checkpoints supported transparently) gives every model clean quality tiers and automatic hardware-memory fitting — **without bit-width guesswork**:
 
 | Tier | Alias / Grade | Positioning | Typical Density |
 |---|---|---|---|
 | **TFQ Ultra** | `ultra` · `45` · `tfq-45` | Studio reference — virtually indistinguishable from FP8/BF16 | `4.5` |
 | **TFQ Pro** | `pro` · `40` · `tfq-40` | Flagship sweet spot — near-lossless with huge KV headroom | `4.0` |
 | **TFQ Balanced** | `balanced` · `35` / `30` | Fast daily driver + massive context | `3.5 / 3.0` |
-| **TFQ Compact** | `compact` · `25` · `tfq-25` | High-density hero tier (per-128-row-block mixed) | `2.5` |
+| **TFQ Compact** | `compact` · `25` · `tfq-25` | High-density hero tier (per-128-row-block & per-expert mixed) | `2.5` |
 | **TFQ Micro** | `micro` · `20` · `tfq-20` | Maximum compression | `2.0` |
 | **Auto-Fit RAM** | `512g` · `256g` · `128g` · `24g` | Pulls ONLY the exact HTTP Range bytes that fit your machine (`--node R/N` for TP) | adaptive |
 
-- **Beats EXLR8 on every level (`100%` win rate on exact `fp64` full-vocab KL across all 34 runs):**
+- **Frontier Quality Across Dense & 618B MoE Models (`[MEASURED]`):**
+  - **Frontier 618B / 384-Expert MoE (`Inkling-2-Small`, **TFQ Compact** at `2.543 bpw`, `190 GiB` total packaged checkpoint):** Sequential 48-layer per-expert Hessian LDLQ-H + `--polish --polish-su` cuts exact `200,058`-vocab `fp64` model-text KL **`5.72×`** (`0.024670 -> 0.004314`, `-82.5%` vs data-free TFQ Compact), reaches **`97.99%` top-1 agreement** (`+3.06 pp`), and achieves **`2 / 0` stop flips** (`0` confident stop flips; code KL **`0.003269` / `8.95×`**, math KL **`0.001402` / `10.63×`**) over 100 disjoint held-out sequences (`97,815` tokens).
   - **Frontier 8B (`Meta-Llama-3.1-8B-Instruct`, all 224 linears):** **TFQ Compact (`2.5` mixed)** cuts exact `128k`-vocab KL **`-17.02%`**, ΔPPL **`-8.54%`**, Top-1 **`+0.98 pp`** vs EXLR8 `{2, 3}` (plus `-4.27%` KL / `-3.19%` ΔPPL at `Micro` and `-8.19%` KL at `3.0`).
-  - **`Qwen2.5-1.5B` (all 196 linears):** **TFQ Compact (`2.5` mixed)** cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ-25` beats EXLR8 `{2, 3, 4}` mixed); **TFQ Pro (`4.0`)** cuts ΔPPL **`-39.1%`** & KL **`-10.2%`** vs EXLR8.
+  - **`Qwen2.5-1.5B` (all 196 linears):** **TFQ Compact (`2.5` mixed)** cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ-25` beats EXLR8 `{2, 3, 4}` mixed); **TFQ Pro (`4.0`)** cuts ΔPPL **`-39.1%`** & KL **`-10.2%`** vs EXLR8 (`100%` win rate across all 34 head-to-head runs).
   - **GPU Speed & Live Serving:** **`1.13×–1.39×` faster Metal decode** & **`1.03×–1.94×` faster Metal prefill** (`18/18` wins on Apple M5 Max), live `Meta-Llama-3.1-8B` **TFQ Compact** at **`50.3 tok/s`** on Apple M5 Max, and full NVIDIA CUDA FP16 `m16n8k16` & FP8 `m16n8k32` + fused MoE + `--tp 2/4/8` (`0` spills, `cos = 1.0000000`, up to `380.3 GB/s` / `32.11 TFLOPS` FP8 on GB10). See [`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md).
 - **Backward Compatibility:** Legacy `TFQ3` (`3/4/5b` vector quantization) and `TFQ4-E8P` (`2.001 / 2.251 bpw` True QuIP# $E_8 + \frac{1}{4}$ lattices) remain supported via `tfq --format tfq3|tfq4` and `tfq3`.
 
 > **One Checkpoint Format, Byte-Identical Conversion Across Platforms:**
-> The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all **20/20** TFQ5 dense + mixed-rowblk + MoE and **11/11** TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
+> The same `.tffp5`/`.tffpw`/`.tffp4` checkpoint file runs unmodified on both Apple Silicon (Metal) and NVIDIA GPUs (CUDA `sm_80+`), and both Metal and CUDA converters emit **byte-for-byte identical files** (matching SHA-256 across all **20/20** TFQ dense + mixed-rowblk + MoE and **11/11** legacy TFQ4 verification artifacts) from the same source weights via embedded canonical tables (`reference/tables/`) and deterministic IEEE-754 encoder paths. *(Inference kernels on Metal vs CUDA use each architecture's native MMA and reduction schedules, so cross-vendor inference outputs match within normal fp16/bf16 rounding tolerance.)*
 
-### How TFQ Works (and When to Use Data-Free vs. Calibrated Mode)
-1. **Default mode (`100% data-free`, minutes to convert):** Applies a deterministic **randomized 2D Fast Walsh–Hadamard Transform (`2D FWHT-128`)** to every `128×128` tile, sets the `fp16` block scale to `RMS * shrink`, and encodes 2D weight pairs via a **256-wide beam search** over 32-bit trellis states against one fixed **16 KiB canonical Gaussian codebook** (`pw_v3_tables.bin`). For MoE models without `--trace`, expert sensitivity is scored **100% data-free** from router row L2 norms + expert weight-scale energy ([`src/converters/moe_heat_rank.hpp`](src/converters/moe_heat_rank.hpp)) — never index order.
-2. **Optional calibration-aware modes (same binary format, zero runtime cost):**
-   - **Hessian-LDLQ (`tools/tfq3_hessian.py`):** Optimizes real activation output error $\|(W - \hat{W})X^T\|_F^2$ in TFQ3's rotated domain via block-Cholesky LDLQ + closed-form Hessian-optimal fp16 tile scales, exporting standard `TFPN`/`TFP4` shards.
-   - **Trace-guided HeatAlloc (`--trace <counts.txt>`):** Uses calibration routing counts (explicitly **uses calibration data**) to assign higher bit widths to hotter MoE experts.
-3. **16 KiB–aligned zero-copy shards + bit-exact speculative decoding:** Fixed reduction order per `(N, K)` guarantees **100% bit-exact** `DFlash2`, `DSpine`, and `MTP` speculative verification (`--no-drafts == drafted` at `temp=0`) across the tested decode ranges: **`rows = 1..32` on Metal** and **`rows = 1..64` on CUDA** (single-weight-read multi-row decode across all Qwen3.8-27B shapes and `N > 34816`).
+### How TFQ Works (Data-Free & Calibrated Modes)
+1. **Weyl Golden-Angle 16-bit Gaussian Trellis (`1.5–5.0` in `0.5` steps):** Applies `su/sv` equilibration + `128×128` 2D Fast Walsh–Hadamard rotation (`2D FWHT-128`), then encodes independent `16×16` MMA-native tiles via exact 65,536-state Viterbi (32 KiB on-chip TG-SRAM Metal kernels & CUDA compressed-SMEM kernels) or fast beam-1024 against one fixed **4 KiB** canonical normal bin-mean LUT (`lut_fp16[2048]`, plus companion `2 KiB` `lut_e4m3[2048]` for Hopper/Blackwell FP8 prefill). Per-128-row-block mixed widths (`FLAG_PER_ROWBLK_RATE`) let a single tensor blend `0.5`-step rates with zero warp divergence and stateless `--tp 2/4/8` sharding.
+2. **Data-free mode (minutes to convert):** Runs out of the box with zero calibration data — scoring MoE expert importance from router norms + weight energy (`moe_heat_rank.hpp`) and supporting automatic hardware-memory fitting (`--target-gib` / `--fit`).
+3. **Calibrated Hessian-LDLQ + Scale/`su` Polish (same binary format, zero runtime decode cost):**
+   - **Block-16 Backward Hessian LDLQ-H (`--hessian-dir`):** Minimizes real activation error $\|(W - \hat{W})X^T\|_F^2$ in the rotated domain with damped Cholesky error feedback, per-expert MoE Hessians, fused `gate+up` batching, and optional sequential 2-stage layer conversion (`--stage gu`, `--stage down --merge-gu`).
+   - **2-Step Scale + Exact Hessian `su` Polish (`--polish --polish-su`):** Refines `S_blk`, `sv`, and input channel scales `su` in exact `fp16` with strict Hessian monotonicity guards at zero runtime cost.
+   - **0.5-Step Hessian-KL Knapsack (`tfq knapsack` / `--rate-plan`):** Allocates fractional density across projections, 128-row blocks, and MoE experts.
+4. **16 KiB–aligned zero-copy shards + bit-exact speculative decoding:** Fixed reduction order guarantees **100% bit-exact** `DFlash2`, `DSpine`, and `MTP` speculative verification (`--no-drafts == drafted` at `temp=0`).
 
 ---
 
 ## Get Started
 
-### 1. Install `tfq3` (one command — auto-detects Mac Metal or NVIDIA CUDA)
+### 1. Install `tfq` (one command — auto-detects Mac Metal or NVIDIA CUDA)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ashhart/TFQ/main/install.sh | bash
@@ -52,7 +55,8 @@ curl -fsSL https://raw.githubusercontent.com/ashhart/TFQ/main/install.sh | bash
 tfq /path/to/GLM-5.3-FP8 --tier ultra                                           # TFQ Ultra (4.5 studio reference, ~408 GiB on 512 GB Studio)
 tfq /path/to/GLM-5.3-FP8 --tier pro                                             # TFQ Pro (4.0 flagship sweet spot, ~366 GiB)
 tfq meta-llama/Llama-3.1-8B-Instruct --tier compact --mixed-rowblk --polish     # TFQ Compact (2.5 per-block mixed + CD polish)
-tfq /path/to/Inkling-2-Mini --family inkling2 --moe-mode heat43525              # frontier TFQ MoE
+tfq /path/to/Inkling-2-Small --family inkling2 --rate-plan plan.json \
+    --hessian-dir ./H --polish --polish-su                                      # Calibrated frontier MoE (LDLQ-H + scale/su polish)
 
 # Single-repo HTTP Range pull — pull by tier, grade (45/40/25), or your machine's RAM + TP rank
 tfq pull TensorFold/GLM-5.3-TFQ --tier ultra --out ./GLM-5.3-TFQ-Ultra
@@ -73,9 +77,9 @@ tfq3 /path/to/GLM-5.3-Flash-FP8 --glm-mode heat43225 --keep-nonmoe-bf16      # ~
 tfq3 /path/to/Inkling-2-Mini --mode heat43225                                # 7.68 GiB (-32.6% vs uniform4)
 
 # Validate, inspect, or evaluate & export a Hugging Face model card
-tfq3 inspect -v ./Qwen3.8-27B-TFQ3
-tfq3-eval --checkpoint ./Qwen2.5-1.5B-TFQ3 --ref-model Qwen/Qwen2.5-1.5B --model-card MODEL_CARD_SNIPPET.md
-tfq3 doctor
+tfq inspect -v ./Inkling-2-Small-TFQ-Compact
+tfq3-eval --checkpoint ./Qwen2.5-1.5B-TFQ --ref-model Qwen/Qwen2.5-1.5B --model-card MODEL_CARD_SNIPPET.md
+tfq doctor
 ```
 
 ### 3. Run Anywhere — PyTorch / Hugging Face, vLLM, or TensorFold
@@ -155,14 +159,16 @@ git clone https://github.com/ashhart/TFQ.git
 cd TFQ
 
 # macOS (Apple Silicon Metal):
-make install           # builds Metal converters (TFQ3 + TFQ4) + metallibs and installs `tfq3` into ~/.local/bin
+make install           # builds Metal converters (TFQ + legacy TFQ3/TFQ4) + metallibs and installs `tfq` / `tfq3` into ~/.local/bin
 make test              # runs Python references, golden vectors, data-free MoE ranker, strict validator controls, and GPU E2E round-trips
-make test-metal        # fp64 Metal parity (3b/4b/5b bit-exact sk8 r1==r16==r32 + BM=32 prefill + Col-TP/Row-TP=4) + bench
-make test-tfq4-metal   # fp64 Metal parity (2.001 bpw 8D E8-initialized Voronoi, bit-exact r1==r16) + bench
+make test-tfq5-metal   # fp64 Metal parity across all TFQ rates (1.5–5.0 + mixed-rowblk) + bench
+make test-metal        # fp64 Metal parity (legacy TFQ3 3b/4b/5b bit-exact sk8 r1==r16==r32 + BM=32 prefill + Col-TP/Row-TP=4) + bench
+make test-tfq4-metal   # fp64 Metal parity (legacy TFQ4 2.001 bpw 8D E8-initialized Voronoi, bit-exact r1==r16) + bench
 
 # Linux (NVIDIA CUDA — pass CUDA_ARCH=sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_121):
 make install CUDA_ARCH=sm_121
 make test CUDA_ARCH=sm_121
+make test-tfq5-cuda CUDA_ARCH=sm_121
 make test-cuda CUDA_ARCH=sm_121
 make test-tfq4-cuda CUDA_ARCH=sm_121
 ```
@@ -171,13 +177,13 @@ make test-tfq4-cuda CUDA_ARCH=sm_121
 
 ## Documentation & Tools
 
-- **[`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md)** — TFQ5 Weyl Golden-Angle 16-bit trellis specification, `FLAG_PER_ROWBLK_RATE` mixed widths, frontier `Llama-3.1-8B` / `Qwen2.5-1.5B` vs EXLR8 receipts, Metal/CUDA speeds, and live TensorFold serving.
+- **[`docs/TFQ5_TRELLIS.md`](docs/TFQ5_TRELLIS.md)** — TFQ Weyl Golden-Angle 16-bit trellis specification, `FLAG_PER_ROWBLK_RATE` mixed widths, per-expert MoE Hessian LDLQ-H + `--polish-su`, frontier `Inkling-2-Small` / `Llama-3.1-8B` / `Qwen2.5-1.5B` receipts, Metal/CUDA speeds, and live TensorFold serving.
 - **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — Mathematical formulation of `2D FWHT-128`, `2D-AffineCoset/half4`, state-hash split-K resume, and Metal/CUDA execution.
-- **[`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md)** — Byte-level binary specification for `PWV3`/`PWV4` tables and `TFPN`/`TFPW`/`TFP4` shards.
+- **[`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md)** — Byte-level binary specification for canonical tables and shard formats.
 - **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — Full provenance-tagged benchmarks (`[MEASURED]` / `[SOURCE-INSPECTED]` / `[NOT VERIFIED]`), plus undrafted GB10 dense receipt [`benchmarks/qwen38_27b_gb10_undrafted.json`](benchmarks/qwen38_27b_gb10_undrafted.json).
-- **[`docs/TFQ4_SUB3BIT.md`](docs/TFQ4_SUB3BIT.md)** — Sub-3-bit (`2.001` & `2.251 bpw`) `TFQ4-E8P` lattice format (`table_kind=0/1/2/3`), hybrid hot/cold MoE (`heat432` / `heat43225`), and Metal/CUDA kernels.
-- **[`docs/TENSORFOLD_LOADER_SPEC.md`](docs/TENSORFOLD_LOADER_SPEC.md)** — Runtime integration spec for GLM `--keep-nonmoe-bf16` and Inkling-2 `TFPW` v3 checkpoints.
-- **[`tools/tfq5_knapsack.py`](tools/tfq5_knapsack.py)** & **[`tools/tfq_profiles.py`](tools/tfq_profiles.py)** — `0.5 bpw` Hessian-KL knapsack planner (`tfq3 knapsack`) and single-repo HTTP Range multi-profile / TP puller (`tfq3 pull` / `tfq3 profile-build`).
+- **[`docs/TFQ4_SUB3BIT.md`](docs/TFQ4_SUB3BIT.md)** — Legacy sub-3-bit (`2.001` & `2.251 bpw`) `TFQ4-E8P` lattice format (`table_kind=0/1/2/3`), hybrid hot/cold MoE (`heat432` / `heat43225`), and Metal/CUDA kernels.
+- **[`docs/TENSORFOLD_LOADER_SPEC.md`](docs/TENSORFOLD_LOADER_SPEC.md)** — Runtime integration spec for GLM `--keep-nonmoe-bf16` and Inkling-2 checkpoints.
+- **[`tools/tfq5_knapsack.py`](tools/tfq5_knapsack.py)** & **[`tools/tfq_profiles.py`](tools/tfq_profiles.py)** — `0.5`-step Hessian-KL knapsack planner (`tfq knapsack`) and single-repo HTTP Range multi-profile / TP puller (`tfq pull` / `tfq profile-build`).
 - **[`tools/tfq3_eval.py`](tools/tfq3_eval.py)** — `tfq3-eval` CLI for offline `XXH64` inspection, WikiText-2 PPL, paired full-vocab `fp64` KL, throughput benchmarks, and Hugging Face model-card generation.
 - **[`tools/tfq3_hessian.py`](tools/tfq3_hessian.py)** — Optional calibration-aware Hessian-weighted Beam-Viterbi + LDLQ encoder (`TFPN`/`TFP4`) and Safetensors Hessian exporter (`--export-hessians` / `--load-hessians`).
 - **[`tools/bench_quantizers.py`](tools/bench_quantizers.py)** — Reproducible WikiText-2 PPL, full-vocab KL, and real-activation Output SNR benchmark + SHA-256 provenance generator.
